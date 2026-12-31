@@ -178,6 +178,7 @@ jobs:
           #include <fcntl.h>
           #include <time.h>
           #include <math.h>
+          #include <errno.h>
           #include <sys/socket.h>
           #include <netinet/in.h>
           #include <arpa/inet.h>
@@ -283,13 +284,27 @@ jobs:
               snprintf(p, sizeof(p), "/proc/%d/mem", pid);
               g_memfd = open(p, O_RDWR);
               if (g_memfd >= 0) return 1;
+              int e1 = errno;
+              fprintf(stderr, "OPEN_MEM_DIRECT_FAIL errno=%d (%s)\n", e1, strerror(e1));
+              fflush(stderr);
+
               if (ptrace(PTRACE_ATTACH, pid, 0, 0) == 0) {
                   int st;
                   waitpid(pid, &st, 0);
                   g_memfd = open(p, O_RDWR);
+                  int e2 = errno;
                   ptrace(PTRACE_DETACH, pid, 0, 0);
-                  if (g_memfd >= 0) return 1;
+                  if (g_memfd >= 0) {
+                      fprintf(stderr, "OPEN_MEM_OK_AFTER_PTRACE\n");
+                      fflush(stderr);
+                      return 1;
+                  }
+                  fprintf(stderr, "OPEN_MEM_AFTER_PTRACE_FAIL errno=%d (%s)\n", e2, strerror(e2));
+              } else {
+                  int ep = errno;
+                  fprintf(stderr, "PTRACE_ATTACH_FAIL errno=%d (%s)\n", ep, strerror(ep));
               }
+              fflush(stderr);
               return 0;
           }
 
@@ -352,6 +367,9 @@ jobs:
 
               char* p = buf;
               while (*p == ' ' || *p == '\t') p++;
+
+              fprintf(stderr, "CMD_PARSED: '%s'\n", p);
+              fflush(stderr);
 
               if (*p == 0) {
                   g_enabled = !g_enabled;
@@ -468,11 +486,25 @@ jobs:
           }
 
           int main(int argc, char** argv) {
+              fprintf(stderr, "DAEMON_START argc=%d\n", argc);
+              fflush(stderr);
               if (argc < 2) return 1;
               g_pid = atoi(argv[1]);
-              if (!procAlive(g_pid)) return 2;
-              if (!openMem(g_pid)) return 3;
+              fprintf(stderr, "TARGET_PID=%d\n", g_pid);
+              fflush(stderr);
+              if (!procAlive(g_pid)) {
+                  fprintf(stderr, "PROC_DEAD\n");
+                  fflush(stderr);
+                  return 2;
+              }
+              if (!openMem(g_pid)) {
+                  fprintf(stderr, "OPEN_MEM_FAILED\n");
+                  fflush(stderr);
+                  return 3;
+              }
               loadMaps(g_pid);
+              fprintf(stderr, "MAPS_LOADED regions=%d\n", g_regionCount);
+              fflush(stderr);
 
               int srv = socket(AF_INET, SOCK_STREAM, 0);
               if (srv < 0) return 4;
@@ -486,12 +518,20 @@ jobs:
               addr.sin_addr.s_addr = inet_addr("127.0.0.1");
               addr.sin_port = htons(27015);
 
-              if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) return 5;
+              if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+                  fprintf(stderr, "BIND_FAIL errno=%d (%s)\n", errno, strerror(errno));
+                  fflush(stderr);
+                  return 5;
+              }
+              fprintf(stderr, "BIND_OK\n");
+              fflush(stderr);
               listen(srv, 1);
 
               while (1) {
                   int cli = accept(srv, NULL, NULL);
                   if (cli < 0) break;
+                  fprintf(stderr, "CLIENT_CONNECTED\n");
+                  fflush(stderr);
 
                   char line[128];
                   while (1) {
@@ -598,15 +638,29 @@ jobs:
                               return@Thread
                           }
 
-                          runOnUiThread { tvStatus.text = "Запуск игры..." }
+                          runOnUiThread {
+                              tvStatus.text = "Root OK, запускаю игру..."
+                              Toast.makeText(this, "Root OK", Toast.LENGTH_SHORT).show()
+                          }
+
                           runRoot("monkey -p $GAME_PACKAGE -c android.intent.category.LAUNCHER 1")
 
                           var pid = 0
                           for (i in 0 until 20) {
                               Thread.sleep(800)
                               val out = runRoot("pidof $GAME_PACKAGE")
-                              pid = out.trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull() ?: 0
-                              if (pid > 0) break
+                              val pids = out.trim().split(Regex("\\s+")).filter { it.toIntOrNull() != null }
+                              if (pids.isNotEmpty()) {
+                                  for (p in pids) {
+                                      val m = runRoot("grep -E 'blackrussia|il2cpp|libbr' /proc/$p/maps 2>/dev/null | head -n1")
+                                      if (m.isNotBlank()) {
+                                          pid = p.toInt()
+                                          break
+                                      }
+                                  }
+                                  if (pid == 0) pid = pids[0].toInt()
+                                  break
+                              }
                           }
 
                           runOnUiThread {
@@ -635,8 +689,10 @@ jobs:
           import android.widget.Toast
           import java.io.BufferedReader
           import java.io.BufferedWriter
+          import java.io.File
           import java.net.InetSocketAddress
           import java.net.Socket
+          import java.util.zip.ZipFile
           import kotlin.concurrent.thread
           import kotlin.math.abs
 
@@ -653,6 +709,27 @@ jobs:
                   startForeground(1, buildNotification())
               }
 
+              private fun extractDaemon(): File {
+                  val outFile = File(cacheDir, "hbd")
+                  try {
+                      val apk = File(applicationInfo.sourceDir)
+                      ZipFile(apk).use { zip ->
+                          val entry = zip.getEntry("lib/arm64-v8a/libhbd.so")
+                          if (entry != null) {
+                              zip.getInputStream(entry).use { inp ->
+                                  outFile.outputStream().use { out -> inp.copyTo(out) }
+                              }
+                          }
+                      }
+                  } catch (_: Exception) {}
+                  if (!outFile.exists()) {
+                      val fallback = File(applicationInfo.nativeLibraryDir, "libhbd.so")
+                      if (fallback.exists()) fallback.copyTo(outFile, overwrite = true)
+                  }
+                  outFile.setExecutable(true, false)
+                  return outFile
+              }
+
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   pid = intent?.getIntExtra("pid", 0) ?: 0
                   if (pid <= 0) {
@@ -661,9 +738,14 @@ jobs:
                   }
 
                   thread(isDaemon = true, name = "hb-client") {
-                      val nativeDir = applicationInfo.nativeLibraryDir
-                      val daemonSrc = "$nativeDir/libhbd.so"
-                      val cmd = "pkill -9 -f /data/local/tmp/hbd 2>/dev/null || true; rm -f /data/local/tmp/hbd; cp $daemonSrc /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd && /data/local/tmp/hbd $pid"
+                      val bin = extractDaemon()
+                      if (!bin.exists() || bin.length() < 1000) {
+                          toast("Не удалось извлечь libhbd.so")
+                          stopSelf()
+                          return@thread
+                      }
+
+                      val cmd = "(killall -9 hbd 2>/dev/null; pkill -9 hbd 2>/dev/null; rm -f /data/local/tmp/hbd; cp '${bin.absolutePath}' /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd && chcon u:object_r:shell_exec:s0 /data/local/tmp/hbd 2>/dev/null; echo EXEC_START; /data/local/tmp/hbd $pid) > /data/local/tmp/hbd_out.log 2>&1 &"
                       val proc = try {
                           ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
                       } catch (_: Exception) {
@@ -683,7 +765,14 @@ jobs:
                       }
 
                       if (sock == null) {
-                          toast("Root-демон не запустился")
+                          val log = try {
+                              val p = ProcessBuilder("su", "-c", "cat /data/local/tmp/hbd_out.log 2>/dev/null").start()
+                              p.inputStream.bufferedReader().readText().trim()
+                          } catch (_: Exception) { "" }
+                          try {
+                              ProcessBuilder("su", "-c", "cat /data/local/tmp/hbd_out.log > /sdcard/hbd_debug.txt 2>/dev/null").start().waitFor()
+                          } catch (_: Exception) {}
+                          toast("Демон не стартовал: " + (if (log.isEmpty()) "нет лога (см. /sdcard/hbd_debug.txt)" else log.take(140)))
                           stopSelf()
                           return@thread
                       }
@@ -730,7 +819,7 @@ jobs:
 
               private fun toast(text: String) {
                   Handler(Looper.getMainLooper()).post {
-                      Toast.makeText(applicationContext, text, Toast.LENGTH_SHORT).show()
+                      Toast.makeText(applicationContext, text, Toast.LENGTH_LONG).show()
                   }
               }
 
