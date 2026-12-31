@@ -46,11 +46,13 @@ jobs:
       - name: Unzip and fix project
         run: |
           rm -rf work && mkdir work
-          if [ ! -f HitboxScan.zip ]; then
-            echo "ОШИБКА: HitboxScan.zip не найден в корне репозитория!"
+          ZIP=$(ls *.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP" ]; then
+            echo "ОШИБКА: .zip файл не найден в корне репозитория!"
             exit 1
           fi
-          unzip -o -q HitboxScan.zip -d work
+          echo "Найден архив: $ZIP"
+          unzip -o -q "$ZIP" -d work
           ROOT=$(find work -name settings.gradle -printf '%h\n' | head -n 1)
           if [ -z "$ROOT" ]; then
             echo "ОШИБКА: settings.gradle не найден внутри архива!"
@@ -66,7 +68,7 @@ jobs:
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } }
           }
-          rootProject.name = "HitboxScan"
+          rootProject.name = "HitScan"
           include ':app'
           EOF
 
@@ -133,5 +135,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: HitboxScan-apk
+          name: HitScan-apk
           path: ${{ env.PROJECT_ROOT }}/app/build/outputs/apk/release/*.apk
