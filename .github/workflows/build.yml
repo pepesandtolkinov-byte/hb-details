@@ -48,17 +48,23 @@ jobs:
           rm -rf work && mkdir work
           ZIP=$(ls *.zip 2>/dev/null | head -n 1)
           if [ -z "$ZIP" ]; then
-            echo "ОШИБКА: .zip файл не найден в корне репозитория!"
+            echo "ОШИБКА: .zip файл не найден в корне"
             exit 1
           fi
-          echo "Найден архив: $ZIP"
           unzip -o -q "$ZIP" -d work
           ROOT=$(find work -name settings.gradle -printf '%h\n' | head -n 1)
           if [ -z "$ROOT" ]; then
-            echo "ОШИБКА: settings.gradle не найден внутри архива!"
+            echo "ОШИБКА: settings.gradle не найден"
             exit 1
           fi
           echo "PROJECT_ROOT=$PWD/$ROOT" >> $GITHUB_ENV
+
+          # Определяем пакет из существующих kt/java файлов
+          PKG=$(grep -rh "^package " "$ROOT/app/src/main" 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d '\r')
+          if [ -z "$PKG" ]; then
+            PKG="com.oxygen.hitbox"
+          fi
+          echo "Обнаружен пакет: $PKG"
 
           cat > "$ROOT/settings.gradle" << 'EOF'
           pluginManagement {
@@ -89,17 +95,35 @@ jobs:
           sdk.dir=$ANDROID_SDK_ROOT
           EOF
 
-          cat > "$ROOT/app/build.gradle" << 'EOF'
+          cat > "$ROOT/app/proguard-rules.pro" << 'EOF'
+          -repackageclasses ''
+          -allowaccessmodification
+          -keep class * extends android.app.Activity
+          -keepclasseswithmembernames class * { native <methods>; }
+          EOF
+
+          if [ ! -f "$ROOT/app/src/main/cpp/CMakeLists.txt" ]; then
+            mkdir -p "$ROOT/app/src/main/cpp"
+            cat > "$ROOT/app/src/main/cpp/CMakeLists.txt" << 'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(hitboxscan CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          add_library(hitboxscan SHARED hitbox.cpp)
+          target_link_libraries(hitboxscan log)
+          EOF
+          fi
+
+          cat > "$ROOT/app/build.gradle" << EOF
           plugins {
               id 'com.android.application'
               id 'org.jetbrains.kotlin.android'
           }
           android {
-              namespace 'com.oxygen.hitbox'
+              namespace '$PKG'
               compileSdk 34
               ndkVersion "25.1.8937393"
               defaultConfig {
-                  applicationId "com.oxygen.hitbox"
+                  applicationId "$PKG"
                   minSdk 26
                   targetSdk 34
                   ndk { abiFilters 'arm64-v8a' }
