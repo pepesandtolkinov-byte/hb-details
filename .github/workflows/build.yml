@@ -58,11 +58,9 @@ jobs:
           fi
           echo "PROJECT_ROOT=$PWD/$ROOT" >> $GITHUB_ENV
 
-          PKG="com.oxygen.hitbox"
           KDIR="$ROOT/app/src/main/java/com/oxygen/hitbox"
+          rm -rf "$ROOT/app/src/main/java" "$ROOT/app/src/main/cpp" "$ROOT/app/src/main/jniLibs"
           mkdir -p "$KDIR" "$ROOT/app/src/main/jniLibs/arm64-v8a"
-
-          rm -f "$KDIR/HitboxNative.kt"
 
           cat > "$ROOT/settings.gradle" << 'EOF'
           pluginManagement {
@@ -127,7 +125,8 @@ jobs:
 
               packagingOptions {
                   jniLibs {
-                      keepDebugSymbols += ['**/libhbd.so']
+                      useLegacyPackaging = true
+                      keepDebugSymbols.add('**/libhbd.so')
                   }
               }
 
@@ -153,6 +152,7 @@ jobs:
               <application
                   android:label="HitboxScan"
                   android:allowBackup="false"
+                  android:extractNativeLibs="true"
                   android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
 
                   <activity android:name=".MainActivity" android:exported="true">
@@ -339,7 +339,7 @@ jobs:
               char buf[64];
               size_t j = 0;
               while (idx < len && j < sizeof(buf) - 1) {
-                  char c = isUtf16 ? s[idx] : s[idx];
+                  char c = s[idx];
                   idx += isUtf16 ? 2 : 1;
                   if (c == 0) {
                       if (isUtf16) continue;
@@ -451,11 +451,7 @@ jobs:
                               uint32_t h = fnv1a((const char*)g_buf + i, maxLen);
                               uint64_t now = nowMs();
                               if (!alreadySeen(h, now)) {
-                                  if (utf16) {
-                                      parseCmd((const char*)g_buf + i, maxLen, 1);
-                                  } else {
-                                      parseCmd((const char*)g_buf + i, maxLen, 0);
-                                  }
+                                  parseCmd((const char*)g_buf + i, maxLen, utf16);
                               }
                               i += matchLen;
                           }
@@ -667,7 +663,7 @@ jobs:
                   thread(isDaemon = true, name = "hb-client") {
                       val nativeDir = applicationInfo.nativeLibraryDir
                       val daemonSrc = "$nativeDir/libhbd.so"
-                      val cmd = "killall hbd 2>/dev/null || true; rm -f /data/local/tmp/hbd; cp $daemonSrc /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd && /data/local/tmp/hbd $pid"
+                      val cmd = "pkill -9 -f /data/local/tmp/hbd 2>/dev/null || true; rm -f /data/local/tmp/hbd; cp $daemonSrc /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd && /data/local/tmp/hbd $pid"
                       val proc = try {
                           ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
                       } catch (_: Exception) {
