@@ -228,210 +228,132 @@ jobs:
           #include <sys/ptrace.h>
           #include <sys/wait.h>
 
-          static int g_pid = -1, g_memfd = -1;
+          static int g_pid=-1,g_memfd=-1;
           static uintptr_t g_addrs[800];
           static uint32_t g_orig[800];
-          static int g_addrCount = 0;
-          static int g_enabled = 0;
-          static float g_scale = 1.0f;
-          static uint64_t g_lastBaseScan = 0, g_lastApply = 0;
-          static uint32_t g_basePattern[4] = { 1042536202u, 1052844354u, 1065353216u, 0 };
-          static int g_baseCount = 3;
+          static int g_addrCount=0;
+          static int g_enabled=0;
+          static float g_scale=1.0f;
+          static uint64_t g_lastBaseScan=0,g_lastApply=0;
+          static uint32_t g_basePattern[4]={1042536202u,1052844354u,1065353216u,0};
+          static int g_baseCount=3;
 
-          struct Region { uintptr_t s, e; };
+          struct Region{uintptr_t s,e;};
           static struct Region g_regions[2048];
-          static int g_regionCount = 0;
+          static int g_regionCount=0;
 
-          static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-          static uint64_t nowMs(void) {
-              struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-              return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
-          }
-          static int procAlive(int pid) {
-              char p[64]; snprintf(p, sizeof(p), "/proc/%d", pid);
-              return access(p, F_OK) == 0;
+          static uint32_t fbits(float f){uint32_t u;memcpy(&u,&f,4);return u;}
+          static uint64_t nowMs(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return (uint64_t)ts.tv_sec*1000ULL+ts.tv_nsec/1000000ULL;}
+          static int procAlive(int pid){char p[64];snprintf(p,sizeof(p),"/proc/%d",pid);return access(p,F_OK)==0;}
+
+          static void loadMaps(int pid){
+            g_regionCount=0;char p[64];snprintf(p,sizeof(p),"/proc/%d/maps",pid);
+            FILE*f=fopen(p,"r");if(!f)return;char line[512];
+            while(fgets(line,sizeof(line),f)&&g_regionCount<2048){
+              uintptr_t s=0,e=0;char perms[8]={0},path[256]={0};
+              int n=sscanf(line,"%lx-%lx %7s %*s %*s %*s %255[^\n]",&s,&e,perms,path);
+              if(n<3)continue;
+              if(perms[0]!='r'||perms[1]!='w')continue;
+              if(n>=4&&path[0]=='/')continue;
+              if(e>s&&(e-s)<=(128ULL<<20)){g_regions[g_regionCount].s=s;g_regions[g_regionCount].e=e;g_regionCount++;}
+            }fclose(f);
           }
 
-          static void loadMaps(int pid) {
-              g_regionCount = 0;
-              char p[64]; snprintf(p, sizeof(p), "/proc/%d/maps", pid);
-              FILE* f = fopen(p, "r"); if (!f) return;
-              char line[512];
-              while (fgets(line, sizeof(line), f) && g_regionCount < 2048) {
-                  uintptr_t s = 0, e = 0; char perms[8] = {0}, path[256] = {0};
-                  int n = sscanf(line, "%lx-%lx %7s %*s %*s %*s %255[^\n]", &s, &e, perms, path);
-                  if (n < 3) continue;
-                  if (perms[0] != 'r' || perms[1] != 'w') continue;
-                  if (n >= 4 && path[0] == '/') continue;
-                  if (e > s && (e - s) <= (128ULL << 20)) {
-                      g_regions[g_regionCount].s = s;
-                      g_regions[g_regionCount].e = e;
-                      g_regionCount++;
+          static int openMem(int pid){
+            if(g_memfd>=0){close(g_memfd);g_memfd=-1;}
+            char p[64];snprintf(p,sizeof(p),"/proc/%d/mem",pid);
+            g_memfd=open(p,O_RDWR);
+            if(g_memfd>=0)return 1;
+            int e1=errno;
+            if(ptrace(PTRACE_ATTACH,pid,0,0)==0){
+              int st=0;
+              for(int i=0;i<20;i++){pid_t w=waitpid(pid,&st,__WALL);if(w==pid&&WIFSTOPPED(st))break;if(w<0)break;usleep(10000);}
+              g_memfd=open(p,O_RDWR);
+              int e2=errno;
+              ptrace(PTRACE_DETACH,pid,0,0);
+              if(g_memfd>=0)return 1;
+              printf("ERR openMem direct=%d ptrace=%d (%s)\n",e1,e2,strerror(e2));fflush(stdout);
+            }else{int ep=errno;printf("ERR ptrace attach=%d (%s) mem=%d\n",ep,strerror(ep),e1);fflush(stdout);}
+            return 0;
+          }
+
+          static void scanPattern(uint32_t pattern,int limit){
+            if(g_memfd<0||g_pid<=0)return;
+            loadMaps(g_pid);g_addrCount=0;
+            const size_t CHUNK=1<<20;
+            unsigned char*buf=malloc(CHUNK+8);if(!buf)return;
+            for(int r=0;r<g_regionCount&&g_addrCount<limit;r++){
+              uintptr_t cur=g_regions[r].s;
+              while(cur<g_regions[r].e&&g_addrCount<limit){
+                size_t rem=g_regions[r].e-cur;size_t want=rem>CHUNK?CHUNK:rem;
+                ssize_t got=pread(g_memfd,buf,want,(off_t)cur);if(got<=0)break;
+                size_t off=(size_t)((4-(cur&3))&3);
+                for(ssize_t i=(ssize_t)off;i+4<=got;i+=4){
+                  uint32_t v;memcpy(&v,buf+i,4);
+                  if(v==pattern){g_addrs[g_addrCount]=cur+(uintptr_t)i;g_orig[g_addrCount]=v;g_addrCount++;if(g_addrCount>=limit)break;}
+                }
+                cur+=(uintptr_t)got;if(got<(ssize_t)want)break;
+              }
+            }
+            free(buf);
+          }
+
+          static void scanAnyBase(void){
+            for(int pi=0;pi<g_baseCount;pi++){scanPattern(g_basePattern[pi],400);if(g_addrCount>0)break;}
+          }
+
+          static int writeAll(uint32_t bits){
+            if(g_memfd<0)return 0;int ok=0;
+            for(int i=0;i<g_addrCount;i++){if(pwrite(g_memfd,&bits,4,(off_t)g_addrs[i])==4)ok++;}
+            return ok;
+          }
+          static void restoreBase(void){if(g_memfd<0)return;for(int i=0;i<g_addrCount;i++)pwrite(g_memfd,&g_orig[i],4,(off_t)g_addrs[i]);}
+
+          static void applyCurrent(void){
+            if(g_addrCount==0)scanAnyBase();
+            float base=(g_addrCount>0)?*(float*)&g_orig[0]:0.16f;
+            writeAll(fbits(base*g_scale));
+          }
+
+          int main(int argc,char**argv){
+            setvbuf(stdout,NULL,_IONBF,0);
+            if(argc<2){printf("ERR args\n");return 1;}
+            g_pid=atoi(argv[1]);
+            if(!procAlive(g_pid)){printf("ERR dead_pid=%d\n",g_pid);return 2;}
+            if(!openMem(g_pid)){printf("ERR open_mem_failed\n");return 3;}
+            loadMaps(g_pid);
+            printf("READY pid=%d regions=%d\n",g_pid,g_regionCount);
+
+            char line[128];
+            while(fgets(line,sizeof(line),stdin)){
+              if(strstr(line,"QUIT")){restoreBase();printf("BYE\n");break;}
+              if(!procAlive(g_pid)){restoreBase();printf("DEAD\n");break;}
+              if(strncmp(line,"ON",2)==0){g_enabled=1;if(g_addrCount==0){scanAnyBase();g_lastBaseScan=nowMs();}applyCurrent();}
+              else if(strncmp(line,"OFF",3)==0){g_enabled=0;restoreBase();}
+              else if(strncmp(line,"SET ",4)==0){
+                float v=atof(line+4);if(v<1.0f)v=1.0f;if(v>10.0f)v=10.0f;
+                g_scale=v;g_enabled=1;
+                if(g_addrCount==0){scanAnyBase();g_lastBaseScan=nowMs();}
+                applyCurrent();
+              } else if(strncmp(line,"SCAN ",5)==0){
+                float v=atof(line+5);uint32_t bits=fbits(v);
+                g_baseCount=1;g_basePattern[0]=bits;
+                scanPattern(bits,400);
+                printf("SCANNED pattern=%.3f addrs=%d\n",v,g_addrCount);
+                if(g_addrCount>0){g_enabled=1;applyCurrent();}
+              } else if(strncmp(line,"TICK",4)==0){
+                uint64_t now=nowMs();
+                if(g_enabled){
+                  if(g_addrCount==0){if(now-g_lastBaseScan>3000ULL){scanAnyBase();g_lastBaseScan=now;}}
+                  else {
+                    if(now-g_lastBaseScan>15000ULL){restoreBase();scanAnyBase();g_lastBaseScan=now;}
+                    if(now-g_lastApply>700ULL){applyCurrent();g_lastApply=now;}
                   }
+                }
               }
-              fclose(f);
-          }
-
-          static int openMem(int pid) {
-              if (g_memfd >= 0) { close(g_memfd); g_memfd = -1; }
-              char p[64]; snprintf(p, sizeof(p), "/proc/%d/mem", pid);
-              g_memfd = open(p, O_RDWR);
-              if (g_memfd >= 0) return 1;
-              int e1 = errno;
-              if (ptrace(PTRACE_ATTACH, pid, 0, 0) == 0) {
-                  int st = 0;
-                  for (int i = 0; i < 20; i++) {
-                      pid_t w = waitpid(pid, &st, __WALL);
-                      if (w == pid && WIFSTOPPED(st)) break;
-                      if (w < 0) break;
-                      usleep(10000);
-                  }
-                  g_memfd = open(p, O_RDWR);
-                  int e2 = errno;
-                  ptrace(PTRACE_DETACH, pid, 0, 0);
-                  if (g_memfd >= 0) return 1;
-                  printf("ERR openMem direct=%d ptrace=%d (%s)\n", e1, e2, strerror(e2));
-                  fflush(stdout);
-              } else {
-                  int ep = errno;
-                  printf("ERR ptrace attach=%d (%s) mem=%d\n", ep, strerror(ep), e1);
-                  fflush(stdout);
-              }
-              return 0;
-          }
-
-          static void scanPattern(uint32_t pattern, int limit) {
-              if (g_memfd < 0 || g_pid <= 0) return;
-              loadMaps(g_pid);
-              g_addrCount = 0;
-
-              const size_t CHUNK = 1 << 20;
-              unsigned char* buf = malloc(CHUNK + 8);
-              if (!buf) return;
-
-              for (int r = 0; r < g_regionCount && g_addrCount < limit; r++) {
-                  uintptr_t cur = g_regions[r].s;
-                  while (cur < g_regions[r].e && g_addrCount < limit) {
-                      size_t rem = g_regions[r].e - cur;
-                      size_t want = rem > CHUNK ? CHUNK : rem;
-                      ssize_t got = pread(g_memfd, buf, want, (off_t)cur);
-                      if (got <= 0) break;
-                      size_t off = (size_t)((4 - (cur & 3)) & 3);
-                      for (ssize_t i = (ssize_t)off; i + 4 <= got; i += 4) {
-                          uint32_t v; memcpy(&v, buf + i, 4);
-                          if (v == pattern) {
-                              g_addrs[g_addrCount] = cur + (uintptr_t)i;
-                              g_orig[g_addrCount] = v;
-                              g_addrCount++;
-                              if (g_addrCount >= limit) break;
-                          }
-                      }
-                      cur += (uintptr_t)got;
-                      if (got < (ssize_t)want) break;
-                  }
-              }
-              free(buf);
-          }
-
-          static void scanAnyBase(void) {
-              for (int pi = 0; pi < g_baseCount; pi++) {
-                  scanPattern(g_basePattern[pi], 400);
-                  if (g_addrCount > 0) break;
-              }
-          }
-
-          static int writeAll(uint32_t bits) {
-              if (g_memfd < 0) return 0;
-              int ok = 0;
-              for (int i = 0; i < g_addrCount; i++) {
-                  if (pwrite(g_memfd, &bits, 4, (off_t)g_addrs[i]) == 4) ok++;
-              }
-              return ok;
-          }
-
-          static void restoreBase(void) {
-              if (g_memfd < 0) return;
-              for (int i = 0; i < g_addrCount; i++) {
-                  pwrite(g_memfd, &g_orig[i], 4, (off_t)g_addrs[i]);
-              }
-          }
-
-          static void applyCurrent(void) {
-              if (g_addrCount == 0) scanAnyBase();
-              float base = (g_addrCount > 0) ? *(float*)&g_orig[0] : 0.16f;
-              writeAll(fbits(base * g_scale));
-          }
-
-          int main(int argc, char** argv) {
-              setvbuf(stdout, NULL, _IONBF, 0);
-              if (argc < 2) { printf("ERR args\n"); return 1; }
-              g_pid = atoi(argv[1]);
-              if (!procAlive(g_pid)) { printf("ERR dead_pid=%d\n", g_pid); return 2; }
-              if (!openMem(g_pid)) { printf("ERR open_mem_failed\n"); return 3; }
-              loadMaps(g_pid);
-              printf("READY pid=%d regions=%d\n", g_pid, g_regionCount);
-
-              char line[128];
-              while (fgets(line, sizeof(line), stdin)) {
-                  if (strstr(line, "QUIT")) {
-                      restoreBase();
-                      printf("BYE\n");
-                      break;
-                  }
-                  if (!procAlive(g_pid)) {
-                      restoreBase();
-                      printf("DEAD\n");
-                      break;
-                  }
-                  if (strncmp(line, "ON", 2) == 0) {
-                      g_enabled = 1;
-                      if (g_addrCount == 0) { scanAnyBase(); g_lastBaseScan = nowMs(); }
-                      applyCurrent();
-                  } else if (strncmp(line, "OFF", 3) == 0) {
-                      g_enabled = 0;
-                      restoreBase();
-                  } else if (strncmp(line, "SET ", 4) == 0) {
-                      float v = atof(line + 4);
-                      if (v < 1.0f) v = 1.0f;
-                      if (v > 10.0f) v = 10.0f;
-                      g_scale = v;
-                      g_enabled = 1;
-                      if (g_addrCount == 0) { scanAnyBase(); g_lastBaseScan = nowMs(); }
-                      applyCurrent();
-                  } else if (strncmp(line, "SCAN ", 5) == 0) {
-                      float v = atof(line + 5);
-                      uint32_t bits = fbits(v);
-                      g_baseCount = 1;
-                      g_basePattern[0] = bits;
-                      scanPattern(bits, 400);
-                      printf("SCANNED pattern=%.3f addrs=%d\n", v, g_addrCount);
-                      if (g_addrCount > 0) {
-                          g_enabled = 1;
-                          applyCurrent();
-                      }
-                  } else if (strncmp(line, "TICK", 4) == 0) {
-                      uint64_t now = nowMs();
-                      if (g_enabled) {
-                          if (g_addrCount == 0) {
-                              if (now - g_lastBaseScan > 3000ULL) { scanAnyBase(); g_lastBaseScan = now; }
-                          } else {
-                              if (now - g_lastBaseScan > 15000ULL) {
-                                  restoreBase();
-                                  scanAnyBase();
-                                  g_lastBaseScan = now;
-                              }
-                              if (now - g_lastApply > 700ULL) {
-                                  applyCurrent();
-                                  g_lastApply = now;
-                              }
-                          }
-                      }
-                  }
-                  printf("STATE %d %.2f %d\n", g_enabled, g_scale, g_addrCount);
-              }
-              restoreBase();
-              if (g_memfd >= 0) close(g_memfd);
-              return 0;
+              printf("STATE %d %.2f %d\n",g_enabled,g_scale,g_addrCount);
+            }
+            restoreBase();if(g_memfd>=0)close(g_memfd);return 0;
           }
           EOF
 
@@ -456,7 +378,6 @@ jobs:
           import androidx.appcompat.app.AppCompatActivity
 
           class MainActivity : AppCompatActivity() {
-
               private val GAME_PACKAGE = "com.br.top"
               private val PREFS = "hb_prefs"
 
@@ -563,6 +484,7 @@ jobs:
               private var toggleBtn: Button? = null
               private var statusView: TextView? = null
 
+              @Volatile private var daemonOut: BufferedWriter? = null
               @Volatile private var desiredScale = 1.0f
               @Volatile private var desiredEnabled = false
               @Volatile private var scaleChanged = false
@@ -615,6 +537,7 @@ jobs:
                       if (proc == null) { updateStatus("su не запустился"); return@thread }
 
                       val out = BufferedWriter(proc.outputStream.writer())
+                      daemonOut = out
                       val inp = BufferedReader(proc.inputStream.reader())
 
                       var lastTick = 0L
@@ -640,6 +563,7 @@ jobs:
                           } catch (_: Exception) { break }
                           Thread.sleep(180)
                       }
+                      daemonOut = null
                       try { out.write("QUIT\n"); out.flush() } catch (_: Exception) {}
                       try { proc.destroy() } catch (_: Exception) {}
                       stopSelf()
@@ -756,13 +680,13 @@ jobs:
                       setOnClickListener {
                           val v = scanInput.text.toString().toFloatOrNull()
                           if (v != null) {
-                              thread(isDaemon = true) {
-                                  try {
-                                      val curProcField = javaClass.getDeclaredField("out")
-                                      curProcField.isAccessible = true
-                                      val bw = curProcField.get(this@ScanService) as? BufferedWriter
-                                      bw?.write("SCAN %.4f\n".format(v)); bw?.flush()
-                                  } catch (_: Exception) {}
+                              val bw = daemonOut
+                              if (bw != null) {
+                                  thread(isDaemon = true) {
+                                      try { bw.write("SCAN %.4f\n".format(v)); bw.flush() } catch (_: Exception) {}
+                                  }
+                              } else {
+                                  updateStatus("Демон ещё не готов")
                               }
                           }
                       }
