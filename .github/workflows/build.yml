@@ -19,7 +19,7 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install Android SDK, NDK, CMake
+      - name: Install Android SDK, NDK
         run: |
           export ANDROID_SDK_ROOT=$HOME/android-sdk
           export ANDROID_HOME=$HOME/android-sdk
@@ -31,40 +31,38 @@ jobs:
           fi
           export PATH=$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$PATH
           yes | sdkmanager --licenses > /dev/null 2>&1 || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;25.1.8937393" "cmake;3.22.1"
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;25.1.8937393"
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
           echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/25.1.8937393" >> $GITHUB_ENV
           echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin" >> $GITHUB_PATH
-          echo "$ANDROID_SDK_ROOT/platform-tools" >> $GITHUB_PATH
 
       - name: Setup Gradle 8.2
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.2
 
-      - name: Unzip and fix project
+      - name: Unzip and rebuild project
         run: |
           rm -rf work && mkdir work
           ZIP=$(ls *.zip 2>/dev/null | head -n 1)
           if [ -z "$ZIP" ]; then
-            echo "ОШИБКА: .zip файл не найден в корне"
+            echo "ОШИБКА: .zip не найден в корне репозитория"
             exit 1
           fi
           unzip -o -q "$ZIP" -d work
           ROOT=$(find work -name settings.gradle -printf '%h\n' | head -n 1)
           if [ -z "$ROOT" ]; then
-            echo "ОШИБКА: settings.gradle не найден"
+            echo "ОШИБКА: settings.gradle не найден внутри архива"
             exit 1
           fi
           echo "PROJECT_ROOT=$PWD/$ROOT" >> $GITHUB_ENV
 
-          # Определяем пакет из существующих kt/java файлов
-          PKG=$(grep -rh "^package " "$ROOT/app/src/main" 2>/dev/null | head -n 1 | awk '{print $2}' | tr -d '\r')
-          if [ -z "$PKG" ]; then
-            PKG="com.oxygen.hitbox"
-          fi
-          echo "Обнаружен пакет: $PKG"
+          PKG="com.oxygen.hitbox"
+          KDIR="$ROOT/app/src/main/java/com/oxygen/hitbox"
+          mkdir -p "$KDIR" "$ROOT/app/src/main/jniLibs/arm64-v8a"
+
+          rm -f "$KDIR/HitboxNative.kt"
 
           cat > "$ROOT/settings.gradle" << 'EOF'
           pluginManagement {
@@ -72,7 +70,7 @@ jobs:
           }
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } }
+              repositories { google(); mavenCentral() }
           }
           rootProject.name = "HitScan"
           include ':app'
@@ -99,36 +97,25 @@ jobs:
           -repackageclasses ''
           -allowaccessmodification
           -keep class * extends android.app.Activity
-          -keepclasseswithmembernames class * { native <methods>; }
           EOF
 
-          if [ ! -f "$ROOT/app/src/main/cpp/CMakeLists.txt" ]; then
-            mkdir -p "$ROOT/app/src/main/cpp"
-            cat > "$ROOT/app/src/main/cpp/CMakeLists.txt" << 'EOF'
-          cmake_minimum_required(VERSION 3.22)
-          project(hitboxscan CXX)
-          set(CMAKE_CXX_STANDARD 17)
-          add_library(hitboxscan SHARED hitbox.cpp)
-          target_link_libraries(hitboxscan log)
-          EOF
-          fi
-
-          cat > "$ROOT/app/build.gradle" << EOF
+          cat > "$ROOT/app/build.gradle" << 'EOF'
           plugins {
               id 'com.android.application'
               id 'org.jetbrains.kotlin.android'
           }
           android {
-              namespace '$PKG'
+              namespace 'com.oxygen.hitbox'
               compileSdk 34
-              ndkVersion "25.1.8937393"
+
               defaultConfig {
-                  applicationId "$PKG"
+                  applicationId "com.oxygen.hitbox"
                   minSdk 26
                   targetSdk 34
-                  ndk { abiFilters 'arm64-v8a' }
-                  externalNativeBuild { cmake { cppFlags '-O2 -fvisibility=hidden -s' } }
+                  versionCode 1
+                  versionName "1.0"
               }
+
               buildTypes {
                   release {
                       signingConfig signingConfigs.debug
@@ -137,20 +124,640 @@ jobs:
                       proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
                   }
               }
-              externalNativeBuild { cmake { path "src/main/cpp/CMakeLists.txt" } }
+
+              packagingOptions {
+                  jniLibs {
+                      keepDebugSymbols += ['**/libhbd.so']
+                  }
+              }
+
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
                   targetCompatibility JavaVersion.VERSION_17
               }
               kotlinOptions { jvmTarget = '17' }
           }
+
           dependencies {
               implementation 'androidx.appcompat:appcompat:1.6.1'
-              implementation 'com.github.topjohnwu.libsu:core:5.0.0'
           }
           EOF
 
-          keytool -genkeypair -v -keystore "$ROOT/app/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" || true
+          cat > "$ROOT/app/src/main/AndroidManifest.xml" << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+
+              <application
+                  android:label="HitboxScan"
+                  android:allowBackup="false"
+                  android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+
+                  <service android:name=".ScanService"
+                      android:foregroundServiceType="specialUse"
+                      android:exported="false"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > "$ROOT/root_daemon.c" << 'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <stdint.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <time.h>
+          #include <math.h>
+          #include <sys/socket.h>
+          #include <netinet/in.h>
+          #include <arpa/inet.h>
+          #include <sys/ptrace.h>
+          #include <sys/wait.h>
+
+          static int g_pid = -1;
+          static int g_memfd = -1;
+          static uintptr_t g_addrs[400];
+          static int g_addrCount = 0;
+          static int g_enabled = 0;
+          static float g_scale = 1.0f;
+          static float g_min_scale = 1.0f;
+          static float g_max_scale = 10.0f;
+          static uint64_t g_lastBaseScan = 0;
+          static uint64_t g_lastChatScan = 0;
+          static uint64_t g_lastApply = 0;
+          static const uint32_t BASE_DWORD = 1042536202u;
+
+          struct Region { uintptr_t s, e; };
+          static struct Region g_regions[2048];
+          static int g_regionCount = 0;
+          static size_t g_regionIdx = 0;
+          static uintptr_t g_cursor = 0;
+          static int g_mapsLoaded = 0;
+
+          struct Seen { uint32_t hash; uint64_t ts; };
+          static struct Seen g_seen[64];
+          static int g_seenCount = 0;
+
+          static unsigned char g_buf[262144 + 256];
+
+          static uint32_t fbits(float f) {
+              uint32_t u;
+              memcpy(&u, &f, 4);
+              return u;
+          }
+
+          static uint64_t nowMs(void) {
+              struct timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+          }
+
+          static int lower(int c) {
+              return (c >= 'A' && c <= 'Z') ? (c + 32) : c;
+          }
+
+          static uint32_t fnv1a(const char* s, size_t n) {
+              uint32_t h = 2166136261u;
+              for (size_t i = 0; i < n; i++) {
+                  h ^= (unsigned char)s[i];
+                  h *= 16777619u;
+              }
+              return h;
+          }
+
+          static int alreadySeen(uint32_t h, uint64_t now) {
+              for (int i = 0; i < g_seenCount; i++) {
+                  if (g_seen[i].hash == h && now - g_seen[i].ts < 120000ULL) return 1;
+              }
+              if (g_seenCount < 64) {
+                  g_seen[g_seenCount].hash = h;
+                  g_seen[g_seenCount].ts = now;
+                  g_seenCount++;
+              } else {
+                  int oldest = 0;
+                  for (int i = 1; i < 64; i++) if (g_seen[i].ts < g_seen[oldest].ts) oldest = i;
+                  g_seen[oldest].hash = h;
+                  g_seen[oldest].ts = now;
+              }
+              return 0;
+          }
+
+          static void loadMaps(int pid) {
+              g_regionCount = 0;
+              char p[64];
+              snprintf(p, sizeof(p), "/proc/%d/maps", pid);
+              FILE* f = fopen(p, "r");
+              if (!f) return;
+              char line[512];
+              while (fgets(line, sizeof(line), f) && g_regionCount < 2048) {
+                  uintptr_t s = 0, e = 0;
+                  char perms[8] = {0};
+                  char path[256] = {0};
+                  int n = sscanf(line, "%lx-%lx %7s %*s %*s %*s %255[^\n]", &s, &e, perms, path);
+                  if (n < 3) continue;
+                  if (perms[0] != 'r' || perms[1] != 'w') continue;
+                  if (n >= 4 && path[0] == '/') continue;
+                  if (e > s && (e - s) <= (128ULL << 20)) {
+                      g_regions[g_regionCount].s = s;
+                      g_regions[g_regionCount].e = e;
+                      g_regionCount++;
+                  }
+              }
+              fclose(f);
+              g_mapsLoaded = 1;
+          }
+
+          static int openMem(int pid) {
+              if (g_memfd >= 0) { close(g_memfd); g_memfd = -1; }
+              char p[64];
+              snprintf(p, sizeof(p), "/proc/%d/mem", pid);
+              g_memfd = open(p, O_RDWR);
+              if (g_memfd >= 0) return 1;
+              if (ptrace(PTRACE_ATTACH, pid, 0, 0) == 0) {
+                  int st;
+                  waitpid(pid, &st, 0);
+                  g_memfd = open(p, O_RDWR);
+                  ptrace(PTRACE_DETACH, pid, 0, 0);
+                  if (g_memfd >= 0) return 1;
+              }
+              return 0;
+          }
+
+          static void scanBase(void) {
+              if (g_memfd < 0 || g_pid <= 0) return;
+              loadMaps(g_pid);
+              g_addrCount = 0;
+
+              const size_t CHUNK = 1 << 20;
+              unsigned char* buf = (unsigned char*)malloc(CHUNK + 8);
+              if (!buf) return;
+
+              for (int r = 0; r < g_regionCount && g_addrCount < 400; r++) {
+                  uintptr_t cur = g_regions[r].s;
+                  while (cur < g_regions[r].e && g_addrCount < 400) {
+                      size_t rem = g_regions[r].e - cur;
+                      size_t want = rem > CHUNK ? CHUNK : rem;
+                      ssize_t got = pread(g_memfd, buf, want, (off_t)cur);
+                      if (got <= 0) break;
+                      size_t startOff = (size_t)((4 - (cur & 3)) & 3);
+                      for (ssize_t i = (ssize_t)startOff; i + 4 <= got; i += 4) {
+                          uint32_t v;
+                          memcpy(&v, buf + i, 4);
+                          if (v == BASE_DWORD) {
+                              g_addrs[g_addrCount++] = cur + (uintptr_t)i;
+                              if (g_addrCount >= 400) break;
+                          }
+                      }
+                      cur += (uintptr_t)got;
+                      if (got < (ssize_t)want) break;
+                  }
+              }
+              free(buf);
+          }
+
+          static int writeAll(uint32_t bits) {
+              if (g_memfd < 0) return 0;
+              int ok = 0;
+              for (int i = 0; i < g_addrCount; i++) {
+                  if (pwrite(g_memfd, &bits, 4, (off_t)g_addrs[i]) == 4) ok++;
+              }
+              return ok;
+          }
+
+          static void parseCmd(const char* s, size_t len, int isUtf16) {
+              size_t idx = isUtf16 ? 14 : 7;
+              char buf[64];
+              size_t j = 0;
+              while (idx < len && j < sizeof(buf) - 1) {
+                  char c = isUtf16 ? s[idx] : s[idx];
+                  idx += isUtf16 ? 2 : 1;
+                  if (c == 0) {
+                      if (isUtf16) continue;
+                      break;
+                  }
+                  if (c == '\n' || c == '\r') break;
+                  buf[j++] = c;
+              }
+              buf[j] = 0;
+
+              char* p = buf;
+              while (*p == ' ' || *p == '\t') p++;
+
+              if (*p == 0) {
+                  g_enabled = !g_enabled;
+                  if (!g_enabled) writeAll(BASE_DWORD);
+                  return;
+              }
+
+              char* dash = strchr(p, '-');
+              if (dash) {
+                  *dash = 0;
+                  float lo = strtof(p, NULL);
+                  float hi = strtof(dash + 1, NULL);
+                  if (lo >= 1.0f && hi <= 10.0f && lo < hi) {
+                      g_min_scale = lo;
+                      g_max_scale = hi;
+                      g_scale = (lo + hi) / 2.0f;
+                      g_enabled = 1;
+                  }
+              } else {
+                  float v = strtof(p, NULL);
+                  if (v >= 1.0f && v <= 10.0f) {
+                      g_scale = v;
+                      g_min_scale = v;
+                      g_max_scale = v;
+                      g_enabled = 1;
+                  }
+              }
+          }
+
+          static int matchHitbox(const unsigned char* p, ssize_t avail, int* isUtf16) {
+              if (avail >= 12 && p[1] == 0 && p[3] == 0 && p[5] == 0 &&
+                  p[7] == 0 && p[9] == 0 && p[11] == 0) {
+                  if (lower(p[0]) == 'h' && lower(p[2]) == 'i' && lower(p[4]) == 't' &&
+                      lower(p[6]) == 'b' && lower(p[8]) == 'o' && lower(p[10]) == 'x') {
+                      *isUtf16 = 1;
+                      return 1;
+                  }
+              }
+              if (avail >= 6) {
+                  if (lower(p[0]) == 'h' && lower(p[1]) == 'i' && lower(p[2]) == 't' &&
+                      lower(p[3]) == 'b' && lower(p[4]) == 'o' && lower(p[5]) == 'x') {
+                      *isUtf16 = 0;
+                      return 1;
+                  }
+              }
+              return 0;
+          }
+
+          static void scanChatBounded(void) {
+              if (g_memfd < 0 || g_pid <= 0) return;
+              uint64_t deadline = nowMs() + 40;
+
+              if (!g_mapsLoaded || g_regionCount == 0) {
+                  loadMaps(g_pid);
+                  g_regionIdx = 0;
+                  g_cursor = g_regionCount > 0 ? g_regions[0].s : 0;
+              }
+              if (g_regionCount == 0) return;
+
+              if (g_regionIdx >= (size_t)g_regionCount) {
+                  g_regionIdx = 0;
+                  g_cursor = g_regions[0].s;
+              }
+              if (g_cursor < g_regions[g_regionIdx].s || g_cursor >= g_regions[g_regionIdx].e) {
+                  g_cursor = g_regions[g_regionIdx].s;
+              }
+
+              while (nowMs() < deadline && g_regionIdx < (size_t)g_regionCount) {
+                  struct Region* r = &g_regions[g_regionIdx];
+                  if (g_cursor >= r->e) {
+                      g_regionIdx++;
+                      if (g_regionIdx < (size_t)g_regionCount) g_cursor = g_regions[g_regionIdx].s;
+                      continue;
+                  }
+                  size_t want = (r->e - g_cursor > 262144) ? 262144 : (r->e - g_cursor);
+                  ssize_t got = pread(g_memfd, g_buf, want, (off_t)g_cursor);
+                  if (got <= 0) {
+                      g_regionIdx++;
+                      if (g_regionIdx < (size_t)g_regionCount) g_cursor = g_regions[g_regionIdx].s;
+                      continue;
+                  }
+
+                  for (ssize_t i = 0; i + 6 < got; i++) {
+                      if (g_buf[i] == '/') {
+                          int utf16 = 0;
+                          int matchLen = 0;
+                          if (matchHitbox(g_buf + i + 1, got - i - 1, &utf16)) {
+                              matchLen = utf16 ? 12 : 6;
+                          } else if (i + 2 < got && g_buf[i + 1] == 0 &&
+                                     matchHitbox(g_buf + i + 2, got - i - 2, &utf16)) {
+                              utf16 = 1;
+                              matchLen = 12;
+                          }
+                          if (matchLen > 0) {
+                              size_t maxLen = (size_t)(got - i);
+                              if (maxLen > 80) maxLen = 80;
+                              uint32_t h = fnv1a((const char*)g_buf + i, maxLen);
+                              uint64_t now = nowMs();
+                              if (!alreadySeen(h, now)) {
+                                  if (utf16) {
+                                      parseCmd((const char*)g_buf + i, maxLen, 1);
+                                  } else {
+                                      parseCmd((const char*)g_buf + i, maxLen, 0);
+                                  }
+                              }
+                              i += matchLen;
+                          }
+                      }
+                  }
+                  g_cursor += (uintptr_t)got;
+              }
+          }
+
+          static int procAlive(int pid) {
+              char p[64];
+              snprintf(p, sizeof(p), "/proc/%d", pid);
+              return access(p, F_OK) == 0;
+          }
+
+          int main(int argc, char** argv) {
+              if (argc < 2) return 1;
+              g_pid = atoi(argv[1]);
+              if (!procAlive(g_pid)) return 2;
+              if (!openMem(g_pid)) return 3;
+              loadMaps(g_pid);
+
+              int srv = socket(AF_INET, SOCK_STREAM, 0);
+              if (srv < 0) return 4;
+
+              int opt = 1;
+              setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+              struct sockaddr_in addr;
+              memset(&addr, 0, sizeof(addr));
+              addr.sin_family = AF_INET;
+              addr.sin_addr.s_addr = inet_addr("127.0.0.1");
+              addr.sin_port = htons(27015);
+
+              if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) return 5;
+              listen(srv, 1);
+
+              while (1) {
+                  int cli = accept(srv, NULL, NULL);
+                  if (cli < 0) break;
+
+                  char line[128];
+                  while (1) {
+                      ssize_t n = recv(cli, line, sizeof(line) - 1, 0);
+                      if (n <= 0) break;
+                      line[n] = 0;
+
+                      if (strstr(line, "QUIT")) {
+                          writeAll(BASE_DWORD);
+                          const char* bye = "BYE\n";
+                          send(cli, bye, strlen(bye), 0);
+                          break;
+                      }
+
+                      if (!procAlive(g_pid)) {
+                          writeAll(BASE_DWORD);
+                          const char* dead = "DEAD\n";
+                          send(cli, dead, strlen(dead), 0);
+                          close(cli);
+                          close(srv);
+                          close(g_memfd);
+                          return 0;
+                      }
+
+                      uint64_t now = nowMs();
+                      if (now - g_lastChatScan >= 500ULL) {
+                          g_lastChatScan = now;
+                          scanChatBounded();
+                      }
+
+                      if (g_enabled) {
+                          if (g_addrCount == 0 || now - g_lastBaseScan >= 15000ULL) {
+                              g_lastBaseScan = now;
+                              scanBase();
+                          }
+                          if (now - g_lastApply >= 800ULL) {
+                              g_lastApply = now;
+                              float sc = g_scale;
+                              if (g_max_scale > g_min_scale) {
+                                  float r = (float)(rand() % 1000) / 1000.0f;
+                                  sc = g_min_scale + r * (g_max_scale - g_min_scale);
+                              }
+                              if (sc < 1.0f) sc = 1.0f;
+                              if (sc > 10.0f) sc = 10.0f;
+                              writeAll(fbits(0.16f * sc));
+                          }
+                      }
+
+                      char resp[128];
+                      snprintf(resp, sizeof(resp), "STATE %d %.2f %d\n", g_enabled, g_scale, g_addrCount);
+                      send(cli, resp, strlen(resp), 0);
+                  }
+                  close(cli);
+              }
+
+              close(srv);
+              return 0;
+          }
+          EOF
+
+          CLANG=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
+          "$CLANG" -O2 -s -fPIE -pie "$ROOT/root_daemon.c" -o "$ROOT/app/src/main/jniLibs/arm64-v8a/libhbd.so" -lm
+
+          cat > "$KDIR/MainActivity.kt" << 'EOF'
+          package com.oxygen.hitbox
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.widget.Button
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+
+              private val GAME_PACKAGE = "com.br.top"
+
+              private fun runRoot(cmd: String): String {
+                  return try {
+                      val p = ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+                      val out = p.inputStream.bufferedReader().readText()
+                      p.waitFor()
+                      out
+                  } catch (_: Exception) {
+                      ""
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+
+                  val tvStatus = findViewById<TextView>(R.id.tvStatus)
+
+                  findViewById<Button>(R.id.btnStart).setOnClickListener {
+                      tvStatus.text = "Проверка root..."
+                      Thread {
+                          val idOut = runRoot("id")
+                          if (!idOut.contains("uid=0")) {
+                              runOnUiThread {
+                                  tvStatus.text = "Root не выдан"
+                                  Toast.makeText(this, "Нужен root", Toast.LENGTH_SHORT).show()
+                              }
+                              return@Thread
+                          }
+
+                          runOnUiThread { tvStatus.text = "Запуск игры..." }
+                          runRoot("monkey -p $GAME_PACKAGE -c android.intent.category.LAUNCHER 1")
+
+                          var pid = 0
+                          for (i in 0 until 20) {
+                              Thread.sleep(800)
+                              val out = runRoot("pidof $GAME_PACKAGE")
+                              pid = out.trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull() ?: 0
+                              if (pid > 0) break
+                          }
+
+                          runOnUiThread {
+                              if (pid > 0) {
+                                  val i = Intent(this, ScanService::class.java).putExtra("pid", pid)
+                                  startForegroundService(i)
+                                  tvStatus.text = "Активно (PID $pid)"
+                              } else {
+                                  tvStatus.text = "Игра не запустилась"
+                              }
+                          }
+                      }.start()
+                  }
+              }
+          }
+          EOF
+
+          cat > "$KDIR/ScanService.kt" << 'EOF'
+          package com.oxygen.hitbox
+
+          import android.app.*
+          import android.content.Intent
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.widget.Toast
+          import java.io.BufferedReader
+          import java.io.BufferedWriter
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import kotlin.concurrent.thread
+          import kotlin.math.abs
+
+          class ScanService : Service() {
+
+              private var running = true
+              private var pid = 0
+              private var lastToast = 0L
+              private var lastEnabled = false
+              private var lastScale = 1.0f
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startForeground(1, buildNotification())
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  pid = intent?.getIntExtra("pid", 0) ?: 0
+                  if (pid <= 0) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  thread(isDaemon = true, name = "hb-client") {
+                      val nativeDir = applicationInfo.nativeLibraryDir
+                      val daemonSrc = "$nativeDir/libhbd.so"
+                      val cmd = "killall hbd 2>/dev/null || true; rm -f /data/local/tmp/hbd; cp $daemonSrc /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd && /data/local/tmp/hbd $pid"
+                      val proc = try {
+                          ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+                      } catch (_: Exception) {
+                          null
+                      }
+
+                      var sock: Socket? = null
+                      for (i in 0 until 24) {
+                          try {
+                              val s = Socket()
+                              s.connect(InetSocketAddress("127.0.0.1", 27015), 500)
+                              sock = s
+                              break
+                          } catch (_: Exception) {
+                              Thread.sleep(250)
+                          }
+                      }
+
+                      if (sock == null) {
+                          toast("Root-демон не запустился")
+                          stopSelf()
+                          return@thread
+                      }
+
+                      try {
+                          val out = BufferedWriter(sock.getOutputStream().writer())
+                          val inp = BufferedReader(sock.getInputStream().reader())
+
+                          while (running) {
+                              out.write("TICK\n")
+                              out.flush()
+                              val resp = inp.readLine() ?: break
+                              if (resp.startsWith("DEAD")) break
+                              if (resp.startsWith("STATE ")) {
+                                  val parts = resp.split(" ")
+                                  val en = parts.getOrNull(1) == "1"
+                                  val sc = parts.getOrNull(2)?.toFloatOrNull() ?: 1.0f
+                                  val now = System.currentTimeMillis()
+                                  if (en != lastEnabled || (en && abs(sc - lastScale) > 0.05f)) {
+                                      if (now - lastToast > 700) {
+                                          lastToast = now
+                                          val msg = if (en) "Hitbox ON x%.1f".format(sc) else "Hitbox OFF"
+                                          toast(msg)
+                                      }
+                                      lastEnabled = en
+                                      lastScale = sc
+                                  }
+                              }
+                              Thread.sleep(400)
+                          }
+
+                          out.write("QUIT\n")
+                          out.flush()
+                      } catch (_: Exception) {
+                      } finally {
+                          try { sock.close() } catch (_: Exception) {}
+                          try { proc?.destroy() } catch (_: Exception) {}
+                          stopSelf()
+                      }
+                  }
+
+                  return START_STICKY
+              }
+
+              private fun toast(text: String) {
+                  Handler(Looper.getMainLooper()).post {
+                      Toast.makeText(applicationContext, text, Toast.LENGTH_SHORT).show()
+                  }
+              }
+
+              private fun buildNotification(): Notification {
+                  val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  val ch = "hb"
+                  nm.createNotificationChannel(
+                      NotificationChannel(ch, "Hitbox", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  return Notification.Builder(this, ch)
+                      .setContentTitle("HitboxScan")
+                      .setSmallIcon(android.R.drawable.ic_menu_info_details)
+                      .build()
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  running = false
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
 
       - name: Build Release APK
         working-directory: ${{ env.PROJECT_ROOT }}
