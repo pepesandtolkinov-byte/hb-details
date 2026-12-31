@@ -46,16 +46,10 @@ jobs:
         run: |
           rm -rf work && mkdir work
           ZIP=$(ls *.zip 2>/dev/null | head -n 1)
-          if [ -z "$ZIP" ]; then
-            echo "ОШИБКА: .zip не найден в корне репозитория"
-            exit 1
-          fi
+          if [ -z "$ZIP" ]; then echo "ОШИБКА: .zip не найден"; exit 1; fi
           unzip -o -q "$ZIP" -d work
           ROOT=$(find work -name settings.gradle -printf '%h\n' | head -n 1)
-          if [ -z "$ROOT" ]; then
-            echo "ОШИБКА: settings.gradle не найден внутри архива"
-            exit 1
-          fi
+          if [ -z "$ROOT" ]; then echo "ОШИБКА: settings.gradle не найден"; exit 1; fi
           echo "PROJECT_ROOT=$PWD/$ROOT" >> $GITHUB_ENV
 
           KDIR="$ROOT/app/src/main/java/com/oxygen/hitbox"
@@ -64,9 +58,7 @@ jobs:
           mkdir -p "$KDIR" "$RDIR" "$ROOT/app/src/main/jniLibs/arm64-v8a"
 
           cat > "$ROOT/settings.gradle" << 'EOF'
-          pluginManagement {
-              repositories { google(); mavenCentral(); gradlePluginPortal() }
-          }
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement {
               repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
               repositories { google(); mavenCentral() }
@@ -111,13 +103,22 @@ jobs:
                   applicationId "com.oxygen.hitbox"
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 3
+                  versionName "3.0"
+              }
+
+              signingConfigs {
+                  release {
+                      storeFile file("oxygen.keystore")
+                      storePassword "oxygen123"
+                      keyAlias "oxygen"
+                      keyPassword "oxygen123"
+                  }
               }
 
               buildTypes {
                   release {
-                      signingConfig signingConfigs.debug
+                      signingConfig signingConfigs.release
                       minifyEnabled true
                       shrinkResources true
                       proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -196,6 +197,14 @@ jobs:
                   android:textColor="#FFFFFF"
                   android:backgroundTint="#1E88E5"/>
 
+              <CheckBox
+                  android:id="@+id/cbHide"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="16dp"
+                  android:text="Скрывать при записи/скриншоте"
+                  android:textColor="#FFFFFF"/>
+
               <TextView
                   android:id="@+id/tvStatus"
                   android:layout_width="wrap_content"
@@ -220,14 +229,14 @@ jobs:
           #include <sys/wait.h>
 
           static int g_pid = -1, g_memfd = -1;
-          static uintptr_t g_addrs[400];
-          static uint32_t g_orig[400];
+          static uintptr_t g_addrs[800];
+          static uint32_t g_orig[800];
           static int g_addrCount = 0;
           static int g_enabled = 0;
           static float g_scale = 1.0f;
           static uint64_t g_lastBaseScan = 0, g_lastApply = 0;
-          static const uint32_t BASE_DWORD_1 = 1042536202u; // 0.16f
-          static const uint32_t BASE_DWORD_2 = 1052844354u; // 0.377f (если NEIZZIR уже менял)
+          static uint32_t g_basePattern[4] = { 1042536202u, 1052844354u, 1065353216u, 0 };
+          static int g_baseCount = 3;
 
           struct Region { uintptr_t s, e; };
           static struct Region g_regions[2048];
@@ -269,7 +278,6 @@ jobs:
               g_memfd = open(p, O_RDWR);
               if (g_memfd >= 0) return 1;
               int e1 = errno;
-
               if (ptrace(PTRACE_ATTACH, pid, 0, 0) == 0) {
                   int st = 0;
                   for (int i = 0; i < 20; i++) {
@@ -292,7 +300,7 @@ jobs:
               return 0;
           }
 
-          static void scanBase(void) {
+          static void scanPattern(uint32_t pattern, int limit) {
               if (g_memfd < 0 || g_pid <= 0) return;
               loadMaps(g_pid);
               g_addrCount = 0;
@@ -301,32 +309,35 @@ jobs:
               unsigned char* buf = malloc(CHUNK + 8);
               if (!buf) return;
 
-              uint32_t patterns[2] = { BASE_DWORD_1, BASE_DWORD_2 };
-              for (int pi = 0; pi < 2 && g_addrCount == 0; pi++) {
-                  uint32_t target = patterns[pi];
-                  for (int r = 0; r < g_regionCount && g_addrCount < 400; r++) {
-                      uintptr_t cur = g_regions[r].s;
-                      while (cur < g_regions[r].e && g_addrCount < 400) {
-                          size_t rem = g_regions[r].e - cur;
-                          size_t want = rem > CHUNK ? CHUNK : rem;
-                          ssize_t got = pread(g_memfd, buf, want, (off_t)cur);
-                          if (got <= 0) break;
-                          size_t off = (size_t)((4 - (cur & 3)) & 3);
-                          for (ssize_t i = (ssize_t)off; i + 4 <= got; i += 4) {
-                              uint32_t v; memcpy(&v, buf + i, 4);
-                              if (v == target) {
-                                  g_addrs[g_addrCount] = cur + (uintptr_t)i;
-                                  g_orig[g_addrCount] = v;
-                                  g_addrCount++;
-                                  if (g_addrCount >= 400) break;
-                              }
+              for (int r = 0; r < g_regionCount && g_addrCount < limit; r++) {
+                  uintptr_t cur = g_regions[r].s;
+                  while (cur < g_regions[r].e && g_addrCount < limit) {
+                      size_t rem = g_regions[r].e - cur;
+                      size_t want = rem > CHUNK ? CHUNK : rem;
+                      ssize_t got = pread(g_memfd, buf, want, (off_t)cur);
+                      if (got <= 0) break;
+                      size_t off = (size_t)((4 - (cur & 3)) & 3);
+                      for (ssize_t i = (ssize_t)off; i + 4 <= got; i += 4) {
+                          uint32_t v; memcpy(&v, buf + i, 4);
+                          if (v == pattern) {
+                              g_addrs[g_addrCount] = cur + (uintptr_t)i;
+                              g_orig[g_addrCount] = v;
+                              g_addrCount++;
+                              if (g_addrCount >= limit) break;
                           }
-                          cur += (uintptr_t)got;
-                          if (got < (ssize_t)want) break;
                       }
+                      cur += (uintptr_t)got;
+                      if (got < (ssize_t)want) break;
                   }
               }
               free(buf);
+          }
+
+          static void scanAnyBase(void) {
+              for (int pi = 0; pi < g_baseCount; pi++) {
+                  scanPattern(g_basePattern[pi], 400);
+                  if (g_addrCount > 0) break;
+              }
           }
 
           static int writeAll(uint32_t bits) {
@@ -346,8 +357,9 @@ jobs:
           }
 
           static void applyCurrent(void) {
-              if (g_addrCount == 0) scanBase();
-              writeAll(fbits(0.16f * g_scale));
+              if (g_addrCount == 0) scanAnyBase();
+              float base = (g_addrCount > 0) ? *(float*)&g_orig[0] : 0.16f;
+              writeAll(fbits(base * g_scale));
           }
 
           int main(int argc, char** argv) {
@@ -373,7 +385,7 @@ jobs:
                   }
                   if (strncmp(line, "ON", 2) == 0) {
                       g_enabled = 1;
-                      if (g_addrCount == 0) { scanBase(); g_lastBaseScan = nowMs(); }
+                      if (g_addrCount == 0) { scanAnyBase(); g_lastBaseScan = nowMs(); }
                       applyCurrent();
                   } else if (strncmp(line, "OFF", 3) == 0) {
                       g_enabled = 0;
@@ -384,17 +396,28 @@ jobs:
                       if (v > 10.0f) v = 10.0f;
                       g_scale = v;
                       g_enabled = 1;
-                      if (g_addrCount == 0) { scanBase(); g_lastBaseScan = nowMs(); }
+                      if (g_addrCount == 0) { scanAnyBase(); g_lastBaseScan = nowMs(); }
                       applyCurrent();
+                  } else if (strncmp(line, "SCAN ", 5) == 0) {
+                      float v = atof(line + 5);
+                      uint32_t bits = fbits(v);
+                      g_baseCount = 1;
+                      g_basePattern[0] = bits;
+                      scanPattern(bits, 400);
+                      printf("SCANNED pattern=%.3f addrs=%d\n", v, g_addrCount);
+                      if (g_addrCount > 0) {
+                          g_enabled = 1;
+                          applyCurrent();
+                      }
                   } else if (strncmp(line, "TICK", 4) == 0) {
                       uint64_t now = nowMs();
                       if (g_enabled) {
                           if (g_addrCount == 0) {
-                              if (now - g_lastBaseScan > 3000ULL) { scanBase(); g_lastBaseScan = now; }
+                              if (now - g_lastBaseScan > 3000ULL) { scanAnyBase(); g_lastBaseScan = now; }
                           } else {
                               if (now - g_lastBaseScan > 15000ULL) {
                                   restoreBase();
-                                  scanBase();
+                                  scanAnyBase();
                                   g_lastBaseScan = now;
                               }
                               if (now - g_lastApply > 700ULL) {
@@ -415,6 +438,10 @@ jobs:
           CLANG=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
           "$CLANG" -O2 -s -fPIE -pie "$ROOT/root_daemon.c" -o "$ROOT/app/src/main/jniLibs/arm64-v8a/libhbd.so" -lm
 
+          if [ ! -f "$ROOT/app/oxygen.keystore" ]; then
+            keytool -genkeypair -v -keystore "$ROOT/app/oxygen.keystore" -storepass oxygen123 -alias oxygen -keypass oxygen123 -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Oxygen,OU=Oxygen,O=Oxygen,C=RU"
+          fi
+
           cat > "$KDIR/MainActivity.kt" << 'EOF'
           package com.oxygen.hitbox
 
@@ -423,6 +450,7 @@ jobs:
           import android.os.Bundle
           import android.provider.Settings
           import android.widget.Button
+          import android.widget.CheckBox
           import android.widget.TextView
           import android.widget.Toast
           import androidx.appcompat.app.AppCompatActivity
@@ -430,6 +458,7 @@ jobs:
           class MainActivity : AppCompatActivity() {
 
               private val GAME_PACKAGE = "com.br.top"
+              private val PREFS = "hb_prefs"
 
               private fun runRoot(cmd: String): String {
                   return try {
@@ -449,8 +478,15 @@ jobs:
                   }
 
                   val tvStatus = findViewById<TextView>(R.id.tvStatus)
+                  val cbHide = findViewById<CheckBox>(R.id.cbHide)
+                  val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+                  cbHide.isChecked = prefs.getBoolean("hide_on_record", false)
+                  cbHide.setOnCheckedChangeListener { _, checked ->
+                      prefs.edit().putBoolean("hide_on_record", checked).apply()
+                  }
 
                   findViewById<Button>(R.id.btnStart).setOnClickListener {
+                      prefs.edit().putBoolean("hide_on_record", cbHide.isChecked).apply()
                       tvStatus.text = "Проверка root..."
                       Thread {
                           val idOut = runRoot("id")
@@ -461,7 +497,6 @@ jobs:
                               }
                               return@Thread
                           }
-
                           runOnUiThread { tvStatus.text = "Запуск игры..." }
                           runRoot("monkey -p $GAME_PACKAGE -c android.intent.category.LAUNCHER 1")
 
@@ -525,10 +560,8 @@ jobs:
               private var panelView: LinearLayout? = null
               private var handleParams: WindowManager.LayoutParams? = null
               private var panelParams: WindowManager.LayoutParams? = null
-              private var scaleLabel: TextView? = null
               private var toggleBtn: Button? = null
               private var statusView: TextView? = null
-              private var seek: SeekBar? = null
 
               @Volatile private var desiredScale = 1.0f
               @Volatile private var desiredEnabled = false
@@ -543,6 +576,7 @@ jobs:
                   super.onCreate()
                   startForeground(1, buildNotification())
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  hideOnRecord = getSharedPreferences("hb_prefs", MODE_PRIVATE).getBoolean("hide_on_record", false)
                   buildOverlay()
               }
 
@@ -578,11 +612,7 @@ jobs:
                       val killCmd = "for p in /proc/[0-9]*; do [ \"\$(cat \$p/comm 2>/dev/null)\" = \"hbd\" ] && kill -9 \${p#/proc/} 2>/dev/null; done; "
                       val cmd = "${killCmd}rm -f /data/local/tmp/hbd; cp '${bin.absolutePath}' /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd && exec /data/local/tmp/hbd $pid"
                       val proc = runRoot(cmd)
-
-                      if (proc == null) {
-                          updateStatus("su не запустился")
-                          return@thread
-                      }
+                      if (proc == null) { updateStatus("su не запустился"); return@thread }
 
                       val out = BufferedWriter(proc.outputStream.writer())
                       val inp = BufferedReader(proc.inputStream.reader())
@@ -591,40 +621,24 @@ jobs:
                       while (running) {
                           try {
                               val now = System.currentTimeMillis()
-                              if (scaleChanged) {
-                                  out.write("SET %.2f\n".format(desiredScale)); out.flush()
-                                  scaleChanged = false
-                              } else if (enabledChanged) {
-                                  out.write(if (desiredEnabled) "ON\n" else "OFF\n"); out.flush()
-                                  enabledChanged = false
-                              } else if (now - lastTick > 350) {
-                                  out.write("TICK\n"); out.flush()
-                                  lastTick = now
-                              }
+                              if (scaleChanged) { out.write("SET %.2f\n".format(desiredScale)); out.flush(); scaleChanged = false }
+                              else if (enabledChanged) { out.write(if (desiredEnabled) "ON\n" else "OFF\n"); out.flush(); enabledChanged = false }
+                              else if (now - lastTick > 350) { out.write("TICK\n"); out.flush(); lastTick = now }
 
                               val resp = inp.readLine()
-                              if (resp == null) {
-                                  updateStatus("Демон закрылся (проверь root/память)")
-                                  break
-                              }
-                              if (resp.startsWith("ERR")) {
-                                  updateStatus(resp)
-                              } else if (resp.startsWith("READY")) {
-                                  updateStatus("Подключено: $resp")
-                              } else if (resp.startsWith("STATE ")) {
+                              if (resp == null) { updateStatus("Демон закрылся"); break }
+                              if (resp.startsWith("ERR")) updateStatus(resp)
+                              else if (resp.startsWith("READY")) updateStatus("Подключено: $resp")
+                              else if (resp.startsWith("SCANNED")) updateStatus(resp)
+                              else if (resp.startsWith("STATE ")) {
                                   val parts = resp.split(" ")
                                   daemonEnabled = parts.getOrNull(1) == "1"
                                   daemonScale = parts.getOrNull(2)?.toFloatOrNull() ?: 1.0f
                                   daemonAddrs = parts.getOrNull(3)?.toIntOrNull() ?: 0
                                   Handler(Looper.getMainLooper()).post { updateUiFromDaemon() }
-                              } else if (resp.startsWith("DEAD")) {
-                                  updateStatus("Игра закрыта")
-                                  break
-                              }
-                          } catch (_: Exception) {
-                              break
-                          }
-                          Thread.sleep(200)
+                              } else if (resp.startsWith("DEAD")) { updateStatus("Игра закрыта"); break }
+                          } catch (_: Exception) { break }
+                          Thread.sleep(180)
                       }
                       try { out.write("QUIT\n"); out.flush() } catch (_: Exception) {}
                       try { proc.destroy() } catch (_: Exception) {}
@@ -664,33 +678,21 @@ jobs:
                       type,
                       commonFlags,
                       PixelFormat.TRANSLUCENT
-                  ).apply {
-                      gravity = Gravity.TOP or Gravity.START
-                      x = 40; y = 200
-                  }
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 40; y = 200 }
                   handleView = handle; handleParams = hLp
                   w.addView(handle, hLp)
 
                   var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
                   handle.setOnTouchListener { _, ev ->
                       when (ev.action) {
-                          MotionEvent.ACTION_DOWN -> {
-                              downX = ev.rawX; downY = ev.rawY
-                              startX = hLp.x; startY = hLp.y
-                              moved = false
-                              true
-                          }
+                          MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY; startX = hLp.x; startY = hLp.y; moved = false; true }
                           MotionEvent.ACTION_MOVE -> {
                               val dx = (ev.rawX - downX).toInt(); val dy = (ev.rawY - downY).toInt()
                               if (abs(dx) > 8 || abs(dy) > 8) moved = true
                               hLp.x = startX + dx; hLp.y = startY + dy
-                              w.updateViewLayout(handle, hLp)
-                              true
+                              w.updateViewLayout(handle, hLp); true
                           }
-                          MotionEvent.ACTION_UP -> {
-                              if (!moved) togglePanel()
-                              true
-                          }
+                          MotionEvent.ACTION_UP -> { if (!moved) togglePanel(); true }
                           else -> false
                       }
                   }
@@ -713,12 +715,10 @@ jobs:
                       setTextColor(Color.WHITE)
                       textSize = 16f
                   }
-                  scaleLabel = label
                   val sb = SeekBar(this).apply {
                       max = 90
                       progress = ((desiredScale - 1f) * 10f).roundToInt().coerceIn(0, 90)
                   }
-                  seek = sb
                   sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                       override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                           desiredScale = 1f + progress / 10f
@@ -740,15 +740,43 @@ jobs:
                       btn.text = if (desiredEnabled) "ВЫКЛ" else "ВКЛ"
                       btn.setBackgroundColor(if (desiredEnabled) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
                   }
+
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  val scanInput = EditText(this).apply {
+                      hint = "значение"
+                      setTextColor(Color.WHITE)
+                      hintTextColor = Color.parseColor("#90A4AE")
+                      setBackgroundColor(Color.parseColor("#223040"))
+                      setPadding(16, 8, 16, 8)
+                  }
+                  val scanBtn = Button(this).apply {
+                      text = "Ручной скан"
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#1E88E5"))
+                      setOnClickListener {
+                          val v = scanInput.text.toString().toFloatOrNull()
+                          if (v != null) {
+                              thread(isDaemon = true) {
+                                  try {
+                                      val curProcField = javaClass.getDeclaredField("out")
+                                      curProcField.isAccessible = true
+                                      val bw = curProcField.get(this@ScanService) as? BufferedWriter
+                                      bw?.write("SCAN %.4f\n".format(v)); bw?.flush()
+                                  } catch (_: Exception) {}
+                              }
+                          }
+                      }
+                  }
+                  row.addView(scanInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                  row.addView(scanBtn)
+
                   val hideCb = CheckBox(this).apply {
                       text = "Скрывать при записи"
                       setTextColor(Color.WHITE)
                       isChecked = hideOnRecord
                   }
-                  hideCb.setOnCheckedChangeListener { _, checked ->
-                      hideOnRecord = checked
-                      applySecureFlag()
-                  }
+                  hideCb.setOnCheckedChangeListener { _, checked -> hideOnRecord = checked; applySecureFlag() }
+
                   val status = TextView(this).apply {
                       text = "Ожидание демона..."
                       setTextColor(Color.parseColor("#B0BEC5"))
@@ -761,6 +789,7 @@ jobs:
                   panel.addView(label)
                   panel.addView(sb)
                   panel.addView(btn)
+                  panel.addView(row)
                   panel.addView(hideCb)
                   panel.addView(status)
 
@@ -770,10 +799,7 @@ jobs:
                       type,
                       commonFlags,
                       PixelFormat.TRANSLUCENT
-                  ).apply {
-                      gravity = Gravity.TOP or Gravity.START
-                      x = 40; y = 320
-                  }
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = 40; y = 320 }
                   panelView = panel; panelParams = pLp
               }
 
@@ -781,12 +807,8 @@ jobs:
                   val w = wm ?: return
                   val p = panelView ?: return
                   val lp = panelParams ?: return
-                  if (p.parent != null) {
-                      w.removeView(p)
-                  } else {
-                      applySecureFlag()
-                      w.addView(p, lp)
-                  }
+                  if (p.parent != null) w.removeView(p)
+                  else { applySecureFlag(); w.addView(p, lp) }
               }
 
               private fun applySecureFlag() {
