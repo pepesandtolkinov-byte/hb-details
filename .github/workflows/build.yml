@@ -216,149 +216,199 @@ jobs:
           #include <time.h>
           #include <math.h>
           #include <errno.h>
-          #include <sys/socket.h>
-          #include <netinet/in.h>
-          #include <arpa/inet.h>
           #include <sys/ptrace.h>
           #include <sys/wait.h>
 
-          static int g_pid=-1,g_memfd=-1;
+          static int g_pid = -1, g_memfd = -1;
           static uintptr_t g_addrs[400];
-          static int g_addrCount=0;
-          static int g_enabled=0;
-          static float g_scale=1.0f;
-          static uint64_t g_lastBaseScan=0,g_lastApply=0;
-          static const uint32_t BASE_DWORD=1042536202u;
-          struct Region{uintptr_t s,e;};
+          static uint32_t g_orig[400];
+          static int g_addrCount = 0;
+          static int g_enabled = 0;
+          static float g_scale = 1.0f;
+          static uint64_t g_lastBaseScan = 0, g_lastApply = 0;
+          static const uint32_t BASE_DWORD_1 = 1042536202u; // 0.16f
+          static const uint32_t BASE_DWORD_2 = 1052844354u; // 0.377f (если NEIZZIR уже менял)
+
+          struct Region { uintptr_t s, e; };
           static struct Region g_regions[2048];
-          static int g_regionCount=0;
+          static int g_regionCount = 0;
 
-          static uint32_t fbits(float f){uint32_t u;memcpy(&u,&f,4);return u;}
-          static uint64_t nowMs(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return (uint64_t)ts.tv_sec*1000ULL+ts.tv_nsec/1000000ULL;}
-          static int procAlive(int pid){char p[64];snprintf(p,sizeof(p),"/proc/%d",pid);return access(p,F_OK)==0;}
-
-          static void loadMaps(int pid){
-            g_regionCount=0;
-            char p[64];snprintf(p,sizeof(p),"/proc/%d/maps",pid);
-            FILE*f=fopen(p,"r");if(!f)return;
-            char line[512];
-            while(fgets(line,sizeof(line),f)&&g_regionCount<2048){
-              uintptr_t s=0,e=0;char perms[8]={0},path[256]={0};
-              int n=sscanf(line,"%lx-%lx %7s %*s %*s %*s %255[^\n]",&s,&e,perms,path);
-              if(n<3)continue;
-              if(perms[0]!='r'||perms[1]!='w')continue;
-              if(n>=4&&path[0]=='/')continue;
-              if(e>s&&(e-s)<=(128ULL<<20)){g_regions[g_regionCount].s=s;g_regions[g_regionCount].e=e;g_regionCount++;}
-            }
-            fclose(f);
+          static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+          static uint64_t nowMs(void) {
+              struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+              return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+          }
+          static int procAlive(int pid) {
+              char p[64]; snprintf(p, sizeof(p), "/proc/%d", pid);
+              return access(p, F_OK) == 0;
           }
 
-          static int openMem(int pid){
-            if(g_memfd>=0){close(g_memfd);g_memfd=-1;}
-            char p[64];snprintf(p,sizeof(p),"/proc/%d/mem",pid);
-            g_memfd=open(p,O_RDWR);
-            if(g_memfd>=0)return 1;
-            if(ptrace(PTRACE_ATTACH,pid,0,0)==0){
-              int st;waitpid(pid,&st,0);
-              g_memfd=open(p,O_RDWR);
-              ptrace(PTRACE_DETACH,pid,0,0);
-              if(g_memfd>=0)return 1;
-            }
-            return 0;
-          }
-
-          static void scanBase(void){
-            if(g_memfd<0||g_pid<=0)return;
-            loadMaps(g_pid);
-            g_addrCount=0;
-            const size_t CHUNK=1<<20;
-            unsigned char*buf=malloc(CHUNK+8);if(!buf)return;
-            for(int r=0;r<g_regionCount&&g_addrCount<400;r++){
-              uintptr_t cur=g_regions[r].s;
-              while(cur<g_regions[r].e&&g_addrCount<400){
-                size_t rem=g_regions[r].e-cur;
-                size_t want=rem>CHUNK?CHUNK:rem;
-                ssize_t got=pread(g_memfd,buf,want,(off_t)cur);
-                if(got<=0)break;
-                size_t off=(size_t)((4-(cur&3))&3);
-                for(ssize_t i=(ssize_t)off;i+4<=got;i+=4){
-                  uint32_t v;memcpy(&v,buf+i,4);
-                  if(v==BASE_DWORD){g_addrs[g_addrCount++]=cur+(uintptr_t)i;if(g_addrCount>=400)break;}
-                }
-                cur+=(uintptr_t)got;
-                if(got<(ssize_t)want)break;
-              }
-            }
-            free(buf);
-          }
-
-          static int writeAll(uint32_t bits){
-            if(g_memfd<0)return 0;
-            int ok=0;
-            for(int i=0;i<g_addrCount;i++){if(pwrite(g_memfd,&bits,4,(off_t)g_addrs[i])==4)ok++;}
-            return ok;
-          }
-
-          static void restoreBase(void){writeAll(BASE_DWORD);}
-          static void applyCurrent(void){if(g_addrCount==0)scanBase();writeAll(fbits(0.16f*g_scale));}
-          static void reply(int cli){char resp[128];snprintf(resp,sizeof(resp),"STATE %d %.2f %d\n",g_enabled,g_scale,g_addrCount);send(cli,resp,strlen(resp),0);}
-
-          int main(int argc,char**argv){
-            if(argc<2)return 1;
-            g_pid=atoi(argv[1]);
-            if(!procAlive(g_pid))return 2;
-            if(!openMem(g_pid))return 3;
-            loadMaps(g_pid);
-
-            int srv=socket(AF_INET,SOCK_STREAM,0);
-            if(srv<0)return 4;
-            int opt=1;setsockopt(srv,SOL_SOCKET,SO_REUSEADDR,&opt,sizeof(opt));
-            struct sockaddr_in addr;memset(&addr,0,sizeof(addr));
-            addr.sin_family=AF_INET;addr.sin_addr.s_addr=inet_addr("127.0.0.1");addr.sin_port=htons(27015);
-            if(bind(srv,(struct sockaddr*)&addr,sizeof(addr))<0)return 5;
-            listen(srv,1);
-
-            while(1){
-              int cli=accept(srv,NULL,NULL);
-              if(cli<0)break;
-              char line[128];
-              while(1){
-                ssize_t n=recv(cli,line,sizeof(line)-1,0);
-                if(n<=0)break;
-                line[n]=0;
-                if(strstr(line,"QUIT")){restoreBase();send(cli,"BYE\n",4,0);break;}
-                if(!procAlive(g_pid)){restoreBase();send(cli,"DEAD\n",5,0);close(cli);close(srv);close(g_memfd);return 0;}
-                if(strncmp(line,"ON",2)==0){
-                  g_enabled=1;
-                  if(g_addrCount==0){scanBase();g_lastBaseScan=nowMs();}
-                  applyCurrent();
-                  reply(cli);
-                } else if(strncmp(line,"OFF",3)==0){
-                  g_enabled=0;restoreBase();reply(cli);
-                } else if(strncmp(line,"SET ",4)==0){
-                  float v=atof(line+4);
-                  if(v<1.0f)v=1.0f;if(v>10.0f)v=10.0f;
-                  g_scale=v;g_enabled=1;
-                  if(g_addrCount==0){scanBase();g_lastBaseScan=nowMs();}
-                  applyCurrent();
-                  reply(cli);
-                } else if(strncmp(line,"TICK",4)==0){
-                  uint64_t now=nowMs();
-                  if(g_enabled){
-                    if(g_addrCount==0){
-                      if(now-g_lastBaseScan>5000ULL){scanBase();g_lastBaseScan=now;}
-                    } else {
-                      if(now-g_lastBaseScan>15000ULL){restoreBase();scanBase();g_lastBaseScan=now;}
-                      if(now-g_lastApply>800ULL){applyCurrent();g_lastApply=now;}
-                    }
+          static void loadMaps(int pid) {
+              g_regionCount = 0;
+              char p[64]; snprintf(p, sizeof(p), "/proc/%d/maps", pid);
+              FILE* f = fopen(p, "r"); if (!f) return;
+              char line[512];
+              while (fgets(line, sizeof(line), f) && g_regionCount < 2048) {
+                  uintptr_t s = 0, e = 0; char perms[8] = {0}, path[256] = {0};
+                  int n = sscanf(line, "%lx-%lx %7s %*s %*s %*s %255[^\n]", &s, &e, perms, path);
+                  if (n < 3) continue;
+                  if (perms[0] != 'r' || perms[1] != 'w') continue;
+                  if (n >= 4 && path[0] == '/') continue;
+                  if (e > s && (e - s) <= (128ULL << 20)) {
+                      g_regions[g_regionCount].s = s;
+                      g_regions[g_regionCount].e = e;
+                      g_regionCount++;
                   }
-                  reply(cli);
-                } else reply(cli);
               }
-              close(cli);
-            }
-            close(srv);
-            return 0;
+              fclose(f);
+          }
+
+          static int openMem(int pid) {
+              if (g_memfd >= 0) { close(g_memfd); g_memfd = -1; }
+              char p[64]; snprintf(p, sizeof(p), "/proc/%d/mem", pid);
+              g_memfd = open(p, O_RDWR);
+              if (g_memfd >= 0) return 1;
+              int e1 = errno;
+
+              if (ptrace(PTRACE_ATTACH, pid, 0, 0) == 0) {
+                  int st = 0;
+                  for (int i = 0; i < 20; i++) {
+                      pid_t w = waitpid(pid, &st, __WALL);
+                      if (w == pid && WIFSTOPPED(st)) break;
+                      if (w < 0) break;
+                      usleep(10000);
+                  }
+                  g_memfd = open(p, O_RDWR);
+                  int e2 = errno;
+                  ptrace(PTRACE_DETACH, pid, 0, 0);
+                  if (g_memfd >= 0) return 1;
+                  printf("ERR openMem direct=%d ptrace=%d (%s)\n", e1, e2, strerror(e2));
+                  fflush(stdout);
+              } else {
+                  int ep = errno;
+                  printf("ERR ptrace attach=%d (%s) mem=%d\n", ep, strerror(ep), e1);
+                  fflush(stdout);
+              }
+              return 0;
+          }
+
+          static void scanBase(void) {
+              if (g_memfd < 0 || g_pid <= 0) return;
+              loadMaps(g_pid);
+              g_addrCount = 0;
+
+              const size_t CHUNK = 1 << 20;
+              unsigned char* buf = malloc(CHUNK + 8);
+              if (!buf) return;
+
+              uint32_t patterns[2] = { BASE_DWORD_1, BASE_DWORD_2 };
+              for (int pi = 0; pi < 2 && g_addrCount == 0; pi++) {
+                  uint32_t target = patterns[pi];
+                  for (int r = 0; r < g_regionCount && g_addrCount < 400; r++) {
+                      uintptr_t cur = g_regions[r].s;
+                      while (cur < g_regions[r].e && g_addrCount < 400) {
+                          size_t rem = g_regions[r].e - cur;
+                          size_t want = rem > CHUNK ? CHUNK : rem;
+                          ssize_t got = pread(g_memfd, buf, want, (off_t)cur);
+                          if (got <= 0) break;
+                          size_t off = (size_t)((4 - (cur & 3)) & 3);
+                          for (ssize_t i = (ssize_t)off; i + 4 <= got; i += 4) {
+                              uint32_t v; memcpy(&v, buf + i, 4);
+                              if (v == target) {
+                                  g_addrs[g_addrCount] = cur + (uintptr_t)i;
+                                  g_orig[g_addrCount] = v;
+                                  g_addrCount++;
+                                  if (g_addrCount >= 400) break;
+                              }
+                          }
+                          cur += (uintptr_t)got;
+                          if (got < (ssize_t)want) break;
+                      }
+                  }
+              }
+              free(buf);
+          }
+
+          static int writeAll(uint32_t bits) {
+              if (g_memfd < 0) return 0;
+              int ok = 0;
+              for (int i = 0; i < g_addrCount; i++) {
+                  if (pwrite(g_memfd, &bits, 4, (off_t)g_addrs[i]) == 4) ok++;
+              }
+              return ok;
+          }
+
+          static void restoreBase(void) {
+              if (g_memfd < 0) return;
+              for (int i = 0; i < g_addrCount; i++) {
+                  pwrite(g_memfd, &g_orig[i], 4, (off_t)g_addrs[i]);
+              }
+          }
+
+          static void applyCurrent(void) {
+              if (g_addrCount == 0) scanBase();
+              writeAll(fbits(0.16f * g_scale));
+          }
+
+          int main(int argc, char** argv) {
+              setvbuf(stdout, NULL, _IONBF, 0);
+              if (argc < 2) { printf("ERR args\n"); return 1; }
+              g_pid = atoi(argv[1]);
+              if (!procAlive(g_pid)) { printf("ERR dead_pid=%d\n", g_pid); return 2; }
+              if (!openMem(g_pid)) { printf("ERR open_mem_failed\n"); return 3; }
+              loadMaps(g_pid);
+              printf("READY pid=%d regions=%d\n", g_pid, g_regionCount);
+
+              char line[128];
+              while (fgets(line, sizeof(line), stdin)) {
+                  if (strstr(line, "QUIT")) {
+                      restoreBase();
+                      printf("BYE\n");
+                      break;
+                  }
+                  if (!procAlive(g_pid)) {
+                      restoreBase();
+                      printf("DEAD\n");
+                      break;
+                  }
+                  if (strncmp(line, "ON", 2) == 0) {
+                      g_enabled = 1;
+                      if (g_addrCount == 0) { scanBase(); g_lastBaseScan = nowMs(); }
+                      applyCurrent();
+                  } else if (strncmp(line, "OFF", 3) == 0) {
+                      g_enabled = 0;
+                      restoreBase();
+                  } else if (strncmp(line, "SET ", 4) == 0) {
+                      float v = atof(line + 4);
+                      if (v < 1.0f) v = 1.0f;
+                      if (v > 10.0f) v = 10.0f;
+                      g_scale = v;
+                      g_enabled = 1;
+                      if (g_addrCount == 0) { scanBase(); g_lastBaseScan = nowMs(); }
+                      applyCurrent();
+                  } else if (strncmp(line, "TICK", 4) == 0) {
+                      uint64_t now = nowMs();
+                      if (g_enabled) {
+                          if (g_addrCount == 0) {
+                              if (now - g_lastBaseScan > 3000ULL) { scanBase(); g_lastBaseScan = now; }
+                          } else {
+                              if (now - g_lastBaseScan > 15000ULL) {
+                                  restoreBase();
+                                  scanBase();
+                                  g_lastBaseScan = now;
+                              }
+                              if (now - g_lastApply > 700ULL) {
+                                  applyCurrent();
+                                  g_lastApply = now;
+                              }
+                          }
+                      }
+                  }
+                  printf("STATE %d %.2f %d\n", g_enabled, g_scale, g_addrCount);
+              }
+              restoreBase();
+              if (g_memfd >= 0) close(g_memfd);
+              return 0;
           }
           EOF
 
@@ -416,7 +466,7 @@ jobs:
                           runRoot("monkey -p $GAME_PACKAGE -c android.intent.category.LAUNCHER 1")
 
                           var pid = 0
-                          for (i in 0 until 20) {
+                          for (i in 0 until 25) {
                               Thread.sleep(800)
                               val out = runRoot("pidof $GAME_PACKAGE")
                               val pids = out.trim().split(Regex("\\s+")).filter { it.toIntOrNull() != null }
@@ -462,8 +512,6 @@ jobs:
           import java.io.BufferedReader
           import java.io.BufferedWriter
           import java.io.File
-          import java.net.InetSocketAddress
-          import java.net.Socket
           import java.util.zip.ZipFile
           import kotlin.concurrent.thread
           import kotlin.math.abs
@@ -477,10 +525,10 @@ jobs:
               private var panelView: LinearLayout? = null
               private var handleParams: WindowManager.LayoutParams? = null
               private var panelParams: WindowManager.LayoutParams? = null
-              private var seek: SeekBar? = null
               private var scaleLabel: TextView? = null
               private var toggleBtn: Button? = null
-              private var hideCheck: CheckBox? = null
+              private var statusView: TextView? = null
+              private var seek: SeekBar? = null
 
               @Volatile private var desiredScale = 1.0f
               @Volatile private var desiredEnabled = false
@@ -488,16 +536,14 @@ jobs:
               @Volatile private var enabledChanged = false
               @Volatile private var daemonEnabled = false
               @Volatile private var daemonScale = 1.0f
+              @Volatile private var daemonAddrs = 0
               private var hideOnRecord = false
-
-              private var socket: Socket? = null
-              private var out: BufferedWriter? = null
-              private var inp: BufferedReader? = null
 
               override fun onCreate() {
                   super.onCreate()
                   startForeground(1, buildNotification())
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  buildOverlay()
               }
 
               private fun runRoot(cmd: String): Process? = try {
@@ -510,7 +556,9 @@ jobs:
                       val apk = File(applicationInfo.sourceDir)
                       ZipFile(apk).use { zip ->
                           val entry = zip.getEntry("lib/arm64-v8a/libhbd.so")
-                          if (entry != null) zip.getInputStream(entry).use { i -> outFile.outputStream().use { o -> i.copyTo(o) } }
+                          if (entry != null) {
+                              zip.getInputStream(entry).use { i -> outFile.outputStream().use { o -> i.copyTo(o) } }
+                          }
                       }
                   } catch (_: Exception) {}
                   if (!outFile.exists()) {
@@ -527,62 +575,75 @@ jobs:
 
                   thread(isDaemon = true, name = "hb-client") {
                       val bin = extractDaemon()
-                      val cmd = "(killall -9 hbd 2>/dev/null; pkill -9 hbd 2>/dev/null; rm -f /data/local/tmp/hbd; cp '${bin.absolutePath}' /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd; /data/local/tmp/hbd $pid) > /data/local/tmp/hbd_out.log 2>&1 &"
-                      runRoot(cmd)
+                      val killCmd = "for p in /proc/[0-9]*; do [ \"\$(cat \$p/comm 2>/dev/null)\" = \"hbd\" ] && kill -9 \${p#/proc/} 2>/dev/null; done; "
+                      val cmd = "${killCmd}rm -f /data/local/tmp/hbd; cp '${bin.absolutePath}' /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd && exec /data/local/tmp/hbd $pid"
+                      val proc = runRoot(cmd)
 
-                      var s: Socket? = null
-                      for (i in 0 until 30) {
-                          try {
-                              val sock = Socket()
-                              sock.connect(InetSocketAddress("127.0.0.1", 27015), 500)
-                              s = sock; break
-                          } catch (_: Exception) { Thread.sleep(200) }
+                      if (proc == null) {
+                          updateStatus("su не запустился")
+                          return@thread
                       }
-                      if (s == null) {
-                          Handler(Looper.getMainLooper()).post {
-                              Toast.makeText(applicationContext, "Демон не запустился", Toast.LENGTH_LONG).show()
-                          }
-                          stopSelf(); return@thread
-                      }
-                      socket = s
-                      out = BufferedWriter(s.getOutputStream().writer())
-                      inp = BufferedReader(s.getInputStream().reader())
 
-                      Handler(Looper.getMainLooper()).post { buildOverlay() }
+                      val out = BufferedWriter(proc.outputStream.writer())
+                      val inp = BufferedReader(proc.inputStream.reader())
 
                       var lastTick = 0L
                       while (running) {
                           try {
                               val now = System.currentTimeMillis()
                               if (scaleChanged) {
-                                  out?.write("SET %.2f\n".format(desiredScale)); scaleChanged = false
+                                  out.write("SET %.2f\n".format(desiredScale)); out.flush()
+                                  scaleChanged = false
                               } else if (enabledChanged) {
-                                  out?.write(if (desiredEnabled) "ON\n" else "OFF\n"); enabledChanged = false
-                              } else if (now - lastTick > 400) {
-                                  out?.write("TICK\n"); lastTick = now
+                                  out.write(if (desiredEnabled) "ON\n" else "OFF\n"); out.flush()
+                                  enabledChanged = false
+                              } else if (now - lastTick > 350) {
+                                  out.write("TICK\n"); out.flush()
+                                  lastTick = now
                               }
-                              out?.flush()
-                              val resp = inp?.readLine() ?: break
-                              if (resp.startsWith("DEAD")) break
-                              if (resp.startsWith("STATE ")) {
+
+                              val resp = inp.readLine()
+                              if (resp == null) {
+                                  updateStatus("Демон закрылся (проверь root/память)")
+                                  break
+                              }
+                              if (resp.startsWith("ERR")) {
+                                  updateStatus(resp)
+                              } else if (resp.startsWith("READY")) {
+                                  updateStatus("Подключено: $resp")
+                              } else if (resp.startsWith("STATE ")) {
                                   val parts = resp.split(" ")
                                   daemonEnabled = parts.getOrNull(1) == "1"
                                   daemonScale = parts.getOrNull(2)?.toFloatOrNull() ?: 1.0f
+                                  daemonAddrs = parts.getOrNull(3)?.toIntOrNull() ?: 0
                                   Handler(Looper.getMainLooper()).post { updateUiFromDaemon() }
+                              } else if (resp.startsWith("DEAD")) {
+                                  updateStatus("Игра закрыта")
+                                  break
                               }
-                          } catch (_: Exception) { break }
-                          Thread.sleep(150)
+                          } catch (_: Exception) {
+                              break
+                          }
+                          Thread.sleep(200)
                       }
-                      try { out?.write("QUIT\n"); out?.flush() } catch (_: Exception) {}
-                      try { socket?.close() } catch (_: Exception) {}
+                      try { out.write("QUIT\n"); out.flush() } catch (_: Exception) {}
+                      try { proc.destroy() } catch (_: Exception) {}
                       stopSelf()
                   }
                   return START_STICKY
               }
 
+              private fun updateStatus(text: String) {
+                  Handler(Looper.getMainLooper()).post {
+                      statusView?.text = text
+                      Toast.makeText(applicationContext, text, Toast.LENGTH_SHORT).show()
+                  }
+              }
+
               private fun updateUiFromDaemon() {
                   toggleBtn?.text = if (daemonEnabled) "ВЫКЛ" else "ВКЛ"
                   toggleBtn?.setBackgroundColor(if (daemonEnabled) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
+                  statusView?.text = "Адресов: $daemonAddrs | %s".format(if (daemonEnabled) "ON x%.1f".format(daemonScale) else "OFF")
               }
 
               private fun buildOverlay() {
@@ -611,7 +672,7 @@ jobs:
                   w.addView(handle, hLp)
 
                   var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
-                  handle.setOnTouchListener { v, ev ->
+                  handle.setOnTouchListener { _, ev ->
                       when (ev.action) {
                           MotionEvent.ACTION_DOWN -> {
                               downX = ev.rawX; downY = ev.rawY
@@ -637,14 +698,15 @@ jobs:
                   val panel = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setPadding(32, 24, 32, 24)
-                      setBackgroundColor(Color.parseColor("#E60E1116"))
+                      setBackgroundColor(Color.parseColor("#EE0E1116"))
                       minimumWidth = 700
                   }
                   val header = TextView(this).apply {
-                      text = "@oxygen_project_bot"
+                      text = "▼ @oxygen_project_bot"
                       setTextColor(Color.parseColor("#66E0FF"))
                       textSize = 15f
                       setPadding(0, 0, 0, 12)
+                      setOnClickListener { togglePanel() }
                   }
                   val label = TextView(this).apply {
                       text = "Хитбокс: %.1f".format(desiredScale)
@@ -683,17 +745,24 @@ jobs:
                       setTextColor(Color.WHITE)
                       isChecked = hideOnRecord
                   }
-                  hideCheck = hideCb
                   hideCb.setOnCheckedChangeListener { _, checked ->
                       hideOnRecord = checked
                       applySecureFlag()
                   }
+                  val status = TextView(this).apply {
+                      text = "Ожидание демона..."
+                      setTextColor(Color.parseColor("#B0BEC5"))
+                      textSize = 13f
+                      setPadding(0, 8, 0, 0)
+                  }
+                  statusView = status
 
                   panel.addView(header)
                   panel.addView(label)
                   panel.addView(sb)
                   panel.addView(btn)
                   panel.addView(hideCb)
+                  panel.addView(status)
 
                   val pLp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT,
@@ -748,8 +817,6 @@ jobs:
                   running = false
                   try { wm?.removeView(handleView) } catch (_: Exception) {}
                   try { wm?.removeView(panelView) } catch (_: Exception) {}
-                  try { out?.write("QUIT\n"); out?.flush() } catch (_: Exception) {}
-                  try { socket?.close() } catch (_: Exception) {}
               }
 
               override fun onBind(intent: Intent?): IBinder? = null
