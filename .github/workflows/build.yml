@@ -59,8 +59,9 @@ jobs:
           echo "PROJECT_ROOT=$PWD/$ROOT" >> $GITHUB_ENV
 
           KDIR="$ROOT/app/src/main/java/com/oxygen/hitbox"
-          rm -rf "$ROOT/app/src/main/java" "$ROOT/app/src/main/cpp" "$ROOT/app/src/main/jniLibs"
-          mkdir -p "$KDIR" "$ROOT/app/src/main/jniLibs/arm64-v8a"
+          RDIR="$ROOT/app/src/main/res/layout"
+          rm -rf "$ROOT/app/src/main/java" "$ROOT/app/src/main/cpp" "$ROOT/app/src/main/jniLibs" "$RDIR"
+          mkdir -p "$KDIR" "$RDIR" "$ROOT/app/src/main/jniLibs/arm64-v8a"
 
           cat > "$ROOT/settings.gradle" << 'EOF'
           pluginManagement {
@@ -145,7 +146,7 @@ jobs:
           cat > "$ROOT/app/src/main/AndroidManifest.xml" << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
 
@@ -169,6 +170,42 @@ jobs:
           </manifest>
           EOF
 
+          cat > "$RDIR/activity_main.xml" << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:orientation="vertical"
+              android:gravity="center"
+              android:background="#0B0E13"
+              android:padding="24dp">
+
+              <TextView
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="@oxygen_project_bot"
+                  android:textColor="#66E0FF"
+                  android:textSize="16sp"
+                  android:layout_marginBottom="28dp"/>
+
+              <Button
+                  android:id="@+id/btnStart"
+                  android:layout_width="match_parent"
+                  android:layout_height="56dp"
+                  android:text="СТАРТ"
+                  android:textColor="#FFFFFF"
+                  android:backgroundTint="#1E88E5"/>
+
+              <TextView
+                  android:id="@+id/tvStatus"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="18dp"
+                  android:text="Ожидание"
+                  android:textColor="#B0BEC5"/>
+          </LinearLayout>
+          EOF
+
           cat > "$ROOT/root_daemon.c" << 'EOF'
           #include <stdio.h>
           #include <stdlib.h>
@@ -185,410 +222,143 @@ jobs:
           #include <sys/ptrace.h>
           #include <sys/wait.h>
 
-          static int g_pid = -1;
-          static int g_memfd = -1;
+          static int g_pid=-1,g_memfd=-1;
           static uintptr_t g_addrs[400];
-          static int g_addrCount = 0;
-          static int g_enabled = 0;
-          static float g_scale = 1.0f;
-          static float g_min_scale = 1.0f;
-          static float g_max_scale = 10.0f;
-          static uint64_t g_lastBaseScan = 0;
-          static uint64_t g_lastChatScan = 0;
-          static uint64_t g_lastApply = 0;
-          static const uint32_t BASE_DWORD = 1042536202u;
-
-          struct Region { uintptr_t s, e; };
+          static int g_addrCount=0;
+          static int g_enabled=0;
+          static float g_scale=1.0f;
+          static uint64_t g_lastBaseScan=0,g_lastApply=0;
+          static const uint32_t BASE_DWORD=1042536202u;
+          struct Region{uintptr_t s,e;};
           static struct Region g_regions[2048];
-          static int g_regionCount = 0;
-          static size_t g_regionIdx = 0;
-          static uintptr_t g_cursor = 0;
-          static int g_mapsLoaded = 0;
+          static int g_regionCount=0;
 
-          struct Seen { uint32_t hash; uint64_t ts; };
-          static struct Seen g_seen[64];
-          static int g_seenCount = 0;
+          static uint32_t fbits(float f){uint32_t u;memcpy(&u,&f,4);return u;}
+          static uint64_t nowMs(void){struct timespec ts;clock_gettime(CLOCK_MONOTONIC,&ts);return (uint64_t)ts.tv_sec*1000ULL+ts.tv_nsec/1000000ULL;}
+          static int procAlive(int pid){char p[64];snprintf(p,sizeof(p),"/proc/%d",pid);return access(p,F_OK)==0;}
 
-          static unsigned char g_buf[262144 + 256];
-
-          static uint32_t fbits(float f) {
-              uint32_t u;
-              memcpy(&u, &f, 4);
-              return u;
+          static void loadMaps(int pid){
+            g_regionCount=0;
+            char p[64];snprintf(p,sizeof(p),"/proc/%d/maps",pid);
+            FILE*f=fopen(p,"r");if(!f)return;
+            char line[512];
+            while(fgets(line,sizeof(line),f)&&g_regionCount<2048){
+              uintptr_t s=0,e=0;char perms[8]={0},path[256]={0};
+              int n=sscanf(line,"%lx-%lx %7s %*s %*s %*s %255[^\n]",&s,&e,perms,path);
+              if(n<3)continue;
+              if(perms[0]!='r'||perms[1]!='w')continue;
+              if(n>=4&&path[0]=='/')continue;
+              if(e>s&&(e-s)<=(128ULL<<20)){g_regions[g_regionCount].s=s;g_regions[g_regionCount].e=e;g_regionCount++;}
+            }
+            fclose(f);
           }
 
-          static uint64_t nowMs(void) {
-              struct timespec ts;
-              clock_gettime(CLOCK_MONOTONIC, &ts);
-              return (uint64_t)ts.tv_sec * 1000ULL + ts.tv_nsec / 1000000ULL;
+          static int openMem(int pid){
+            if(g_memfd>=0){close(g_memfd);g_memfd=-1;}
+            char p[64];snprintf(p,sizeof(p),"/proc/%d/mem",pid);
+            g_memfd=open(p,O_RDWR);
+            if(g_memfd>=0)return 1;
+            if(ptrace(PTRACE_ATTACH,pid,0,0)==0){
+              int st;waitpid(pid,&st,0);
+              g_memfd=open(p,O_RDWR);
+              ptrace(PTRACE_DETACH,pid,0,0);
+              if(g_memfd>=0)return 1;
+            }
+            return 0;
           }
 
-          static int lower(int c) {
-              return (c >= 'A' && c <= 'Z') ? (c + 32) : c;
-          }
-
-          static uint32_t fnv1a(const char* s, size_t n) {
-              uint32_t h = 2166136261u;
-              for (size_t i = 0; i < n; i++) {
-                  h ^= (unsigned char)s[i];
-                  h *= 16777619u;
+          static void scanBase(void){
+            if(g_memfd<0||g_pid<=0)return;
+            loadMaps(g_pid);
+            g_addrCount=0;
+            const size_t CHUNK=1<<20;
+            unsigned char*buf=malloc(CHUNK+8);if(!buf)return;
+            for(int r=0;r<g_regionCount&&g_addrCount<400;r++){
+              uintptr_t cur=g_regions[r].s;
+              while(cur<g_regions[r].e&&g_addrCount<400){
+                size_t rem=g_regions[r].e-cur;
+                size_t want=rem>CHUNK?CHUNK:rem;
+                ssize_t got=pread(g_memfd,buf,want,(off_t)cur);
+                if(got<=0)break;
+                size_t off=(size_t)((4-(cur&3))&3);
+                for(ssize_t i=(ssize_t)off;i+4<=got;i+=4){
+                  uint32_t v;memcpy(&v,buf+i,4);
+                  if(v==BASE_DWORD){g_addrs[g_addrCount++]=cur+(uintptr_t)i;if(g_addrCount>=400)break;}
+                }
+                cur+=(uintptr_t)got;
+                if(got<(ssize_t)want)break;
               }
-              return h;
+            }
+            free(buf);
           }
 
-          static int alreadySeen(uint32_t h, uint64_t now) {
-              for (int i = 0; i < g_seenCount; i++) {
-                  if (g_seen[i].hash == h && now - g_seen[i].ts < 120000ULL) return 1;
-              }
-              if (g_seenCount < 64) {
-                  g_seen[g_seenCount].hash = h;
-                  g_seen[g_seenCount].ts = now;
-                  g_seenCount++;
-              } else {
-                  int oldest = 0;
-                  for (int i = 1; i < 64; i++) if (g_seen[i].ts < g_seen[oldest].ts) oldest = i;
-                  g_seen[oldest].hash = h;
-                  g_seen[oldest].ts = now;
-              }
-              return 0;
+          static int writeAll(uint32_t bits){
+            if(g_memfd<0)return 0;
+            int ok=0;
+            for(int i=0;i<g_addrCount;i++){if(pwrite(g_memfd,&bits,4,(off_t)g_addrs[i])==4)ok++;}
+            return ok;
           }
 
-          static void loadMaps(int pid) {
-              g_regionCount = 0;
-              char p[64];
-              snprintf(p, sizeof(p), "/proc/%d/maps", pid);
-              FILE* f = fopen(p, "r");
-              if (!f) return;
-              char line[512];
-              while (fgets(line, sizeof(line), f) && g_regionCount < 2048) {
-                  uintptr_t s = 0, e = 0;
-                  char perms[8] = {0};
-                  char path[256] = {0};
-                  int n = sscanf(line, "%lx-%lx %7s %*s %*s %*s %255[^\n]", &s, &e, perms, path);
-                  if (n < 3) continue;
-                  if (perms[0] != 'r' || perms[1] != 'w') continue;
-                  if (n >= 4 && path[0] == '/') continue;
-                  if (e > s && (e - s) <= (128ULL << 20)) {
-                      g_regions[g_regionCount].s = s;
-                      g_regions[g_regionCount].e = e;
-                      g_regionCount++;
+          static void restoreBase(void){writeAll(BASE_DWORD);}
+          static void applyCurrent(void){if(g_addrCount==0)scanBase();writeAll(fbits(0.16f*g_scale));}
+          static void reply(int cli){char resp[128];snprintf(resp,sizeof(resp),"STATE %d %.2f %d\n",g_enabled,g_scale,g_addrCount);send(cli,resp,strlen(resp),0);}
+
+          int main(int argc,char**argv){
+            if(argc<2)return 1;
+            g_pid=atoi(argv[1]);
+            if(!procAlive(g_pid))return 2;
+            if(!openMem(g_pid))return 3;
+            loadMaps(g_pid);
+
+            int srv=socket(AF_INET,SOCK_STREAM,0);
+            if(srv<0)return 4;
+            int opt=1;setsockopt(srv,SOL_SOCKET,SO_REUSEADDR,&opt,sizeof(opt));
+            struct sockaddr_in addr;memset(&addr,0,sizeof(addr));
+            addr.sin_family=AF_INET;addr.sin_addr.s_addr=inet_addr("127.0.0.1");addr.sin_port=htons(27015);
+            if(bind(srv,(struct sockaddr*)&addr,sizeof(addr))<0)return 5;
+            listen(srv,1);
+
+            while(1){
+              int cli=accept(srv,NULL,NULL);
+              if(cli<0)break;
+              char line[128];
+              while(1){
+                ssize_t n=recv(cli,line,sizeof(line)-1,0);
+                if(n<=0)break;
+                line[n]=0;
+                if(strstr(line,"QUIT")){restoreBase();send(cli,"BYE\n",4,0);break;}
+                if(!procAlive(g_pid)){restoreBase();send(cli,"DEAD\n",5,0);close(cli);close(srv);close(g_memfd);return 0;}
+                if(strncmp(line,"ON",2)==0){
+                  g_enabled=1;
+                  if(g_addrCount==0){scanBase();g_lastBaseScan=nowMs();}
+                  applyCurrent();
+                  reply(cli);
+                } else if(strncmp(line,"OFF",3)==0){
+                  g_enabled=0;restoreBase();reply(cli);
+                } else if(strncmp(line,"SET ",4)==0){
+                  float v=atof(line+4);
+                  if(v<1.0f)v=1.0f;if(v>10.0f)v=10.0f;
+                  g_scale=v;g_enabled=1;
+                  if(g_addrCount==0){scanBase();g_lastBaseScan=nowMs();}
+                  applyCurrent();
+                  reply(cli);
+                } else if(strncmp(line,"TICK",4)==0){
+                  uint64_t now=nowMs();
+                  if(g_enabled){
+                    if(g_addrCount==0){
+                      if(now-g_lastBaseScan>5000ULL){scanBase();g_lastBaseScan=now;}
+                    } else {
+                      if(now-g_lastBaseScan>15000ULL){restoreBase();scanBase();g_lastBaseScan=now;}
+                      if(now-g_lastApply>800ULL){applyCurrent();g_lastApply=now;}
+                    }
                   }
+                  reply(cli);
+                } else reply(cli);
               }
-              fclose(f);
-              g_mapsLoaded = 1;
-          }
-
-          static int openMem(int pid) {
-              if (g_memfd >= 0) { close(g_memfd); g_memfd = -1; }
-              char p[64];
-              snprintf(p, sizeof(p), "/proc/%d/mem", pid);
-              g_memfd = open(p, O_RDWR);
-              if (g_memfd >= 0) return 1;
-              int e1 = errno;
-              fprintf(stderr, "OPEN_MEM_DIRECT_FAIL errno=%d (%s)\n", e1, strerror(e1));
-              fflush(stderr);
-
-              if (ptrace(PTRACE_ATTACH, pid, 0, 0) == 0) {
-                  int st;
-                  waitpid(pid, &st, 0);
-                  g_memfd = open(p, O_RDWR);
-                  int e2 = errno;
-                  ptrace(PTRACE_DETACH, pid, 0, 0);
-                  if (g_memfd >= 0) {
-                      fprintf(stderr, "OPEN_MEM_OK_AFTER_PTRACE\n");
-                      fflush(stderr);
-                      return 1;
-                  }
-                  fprintf(stderr, "OPEN_MEM_AFTER_PTRACE_FAIL errno=%d (%s)\n", e2, strerror(e2));
-              } else {
-                  int ep = errno;
-                  fprintf(stderr, "PTRACE_ATTACH_FAIL errno=%d (%s)\n", ep, strerror(ep));
-              }
-              fflush(stderr);
-              return 0;
-          }
-
-          static void scanBase(void) {
-              if (g_memfd < 0 || g_pid <= 0) return;
-              loadMaps(g_pid);
-              g_addrCount = 0;
-
-              const size_t CHUNK = 1 << 20;
-              unsigned char* buf = (unsigned char*)malloc(CHUNK + 8);
-              if (!buf) return;
-
-              for (int r = 0; r < g_regionCount && g_addrCount < 400; r++) {
-                  uintptr_t cur = g_regions[r].s;
-                  while (cur < g_regions[r].e && g_addrCount < 400) {
-                      size_t rem = g_regions[r].e - cur;
-                      size_t want = rem > CHUNK ? CHUNK : rem;
-                      ssize_t got = pread(g_memfd, buf, want, (off_t)cur);
-                      if (got <= 0) break;
-                      size_t startOff = (size_t)((4 - (cur & 3)) & 3);
-                      for (ssize_t i = (ssize_t)startOff; i + 4 <= got; i += 4) {
-                          uint32_t v;
-                          memcpy(&v, buf + i, 4);
-                          if (v == BASE_DWORD) {
-                              g_addrs[g_addrCount++] = cur + (uintptr_t)i;
-                              if (g_addrCount >= 400) break;
-                          }
-                      }
-                      cur += (uintptr_t)got;
-                      if (got < (ssize_t)want) break;
-                  }
-              }
-              free(buf);
-          }
-
-          static int writeAll(uint32_t bits) {
-              if (g_memfd < 0) return 0;
-              int ok = 0;
-              for (int i = 0; i < g_addrCount; i++) {
-                  if (pwrite(g_memfd, &bits, 4, (off_t)g_addrs[i]) == 4) ok++;
-              }
-              return ok;
-          }
-
-          static void parseCmd(const char* s, size_t len, int isUtf16) {
-              size_t idx = isUtf16 ? 14 : 7;
-              char buf[64];
-              size_t j = 0;
-              while (idx < len && j < sizeof(buf) - 1) {
-                  char c = s[idx];
-                  idx += isUtf16 ? 2 : 1;
-                  if (c == 0) {
-                      if (isUtf16) continue;
-                      break;
-                  }
-                  if (c == '\n' || c == '\r') break;
-                  buf[j++] = c;
-              }
-              buf[j] = 0;
-
-              char* p = buf;
-              while (*p == ' ' || *p == '\t') p++;
-
-              fprintf(stderr, "CMD_PARSED: '%s'\n", p);
-              fflush(stderr);
-
-              if (*p == 0) {
-                  g_enabled = !g_enabled;
-                  if (!g_enabled) writeAll(BASE_DWORD);
-                  return;
-              }
-
-              char* dash = strchr(p, '-');
-              if (dash) {
-                  *dash = 0;
-                  float lo = strtof(p, NULL);
-                  float hi = strtof(dash + 1, NULL);
-                  if (lo >= 1.0f && hi <= 10.0f && lo < hi) {
-                      g_min_scale = lo;
-                      g_max_scale = hi;
-                      g_scale = (lo + hi) / 2.0f;
-                      g_enabled = 1;
-                  }
-              } else {
-                  float v = strtof(p, NULL);
-                  if (v >= 1.0f && v <= 10.0f) {
-                      g_scale = v;
-                      g_min_scale = v;
-                      g_max_scale = v;
-                      g_enabled = 1;
-                  }
-              }
-          }
-
-          static int matchHitbox(const unsigned char* p, ssize_t avail, int* isUtf16) {
-              if (avail >= 12 && p[1] == 0 && p[3] == 0 && p[5] == 0 &&
-                  p[7] == 0 && p[9] == 0 && p[11] == 0) {
-                  if (lower(p[0]) == 'h' && lower(p[2]) == 'i' && lower(p[4]) == 't' &&
-                      lower(p[6]) == 'b' && lower(p[8]) == 'o' && lower(p[10]) == 'x') {
-                      *isUtf16 = 1;
-                      return 1;
-                  }
-              }
-              if (avail >= 6) {
-                  if (lower(p[0]) == 'h' && lower(p[1]) == 'i' && lower(p[2]) == 't' &&
-                      lower(p[3]) == 'b' && lower(p[4]) == 'o' && lower(p[5]) == 'x') {
-                      *isUtf16 = 0;
-                      return 1;
-                  }
-              }
-              return 0;
-          }
-
-          static void scanChatBounded(void) {
-              if (g_memfd < 0 || g_pid <= 0) return;
-              uint64_t deadline = nowMs() + 40;
-
-              if (!g_mapsLoaded || g_regionCount == 0) {
-                  loadMaps(g_pid);
-                  g_regionIdx = 0;
-                  g_cursor = g_regionCount > 0 ? g_regions[0].s : 0;
-              }
-              if (g_regionCount == 0) return;
-
-              if (g_regionIdx >= (size_t)g_regionCount) {
-                  g_regionIdx = 0;
-                  g_cursor = g_regions[0].s;
-              }
-              if (g_cursor < g_regions[g_regionIdx].s || g_cursor >= g_regions[g_regionIdx].e) {
-                  g_cursor = g_regions[g_regionIdx].s;
-              }
-
-              while (nowMs() < deadline && g_regionIdx < (size_t)g_regionCount) {
-                  struct Region* r = &g_regions[g_regionIdx];
-                  if (g_cursor >= r->e) {
-                      g_regionIdx++;
-                      if (g_regionIdx < (size_t)g_regionCount) g_cursor = g_regions[g_regionIdx].s;
-                      continue;
-                  }
-                  size_t want = (r->e - g_cursor > 262144) ? 262144 : (r->e - g_cursor);
-                  ssize_t got = pread(g_memfd, g_buf, want, (off_t)g_cursor);
-                  if (got <= 0) {
-                      g_regionIdx++;
-                      if (g_regionIdx < (size_t)g_regionCount) g_cursor = g_regions[g_regionIdx].s;
-                      continue;
-                  }
-
-                  for (ssize_t i = 0; i + 6 < got; i++) {
-                      if (g_buf[i] == '/') {
-                          int utf16 = 0;
-                          int matchLen = 0;
-                          if (matchHitbox(g_buf + i + 1, got - i - 1, &utf16)) {
-                              matchLen = utf16 ? 12 : 6;
-                          } else if (i + 2 < got && g_buf[i + 1] == 0 &&
-                                     matchHitbox(g_buf + i + 2, got - i - 2, &utf16)) {
-                              utf16 = 1;
-                              matchLen = 12;
-                          }
-                          if (matchLen > 0) {
-                              size_t maxLen = (size_t)(got - i);
-                              if (maxLen > 80) maxLen = 80;
-                              uint32_t h = fnv1a((const char*)g_buf + i, maxLen);
-                              uint64_t now = nowMs();
-                              if (!alreadySeen(h, now)) {
-                                  parseCmd((const char*)g_buf + i, maxLen, utf16);
-                              }
-                              i += matchLen;
-                          }
-                      }
-                  }
-                  g_cursor += (uintptr_t)got;
-              }
-          }
-
-          static int procAlive(int pid) {
-              char p[64];
-              snprintf(p, sizeof(p), "/proc/%d", pid);
-              return access(p, F_OK) == 0;
-          }
-
-          int main(int argc, char** argv) {
-              fprintf(stderr, "DAEMON_START argc=%d\n", argc);
-              fflush(stderr);
-              if (argc < 2) return 1;
-              g_pid = atoi(argv[1]);
-              fprintf(stderr, "TARGET_PID=%d\n", g_pid);
-              fflush(stderr);
-              if (!procAlive(g_pid)) {
-                  fprintf(stderr, "PROC_DEAD\n");
-                  fflush(stderr);
-                  return 2;
-              }
-              if (!openMem(g_pid)) {
-                  fprintf(stderr, "OPEN_MEM_FAILED\n");
-                  fflush(stderr);
-                  return 3;
-              }
-              loadMaps(g_pid);
-              fprintf(stderr, "MAPS_LOADED regions=%d\n", g_regionCount);
-              fflush(stderr);
-
-              int srv = socket(AF_INET, SOCK_STREAM, 0);
-              if (srv < 0) return 4;
-
-              int opt = 1;
-              setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-              struct sockaddr_in addr;
-              memset(&addr, 0, sizeof(addr));
-              addr.sin_family = AF_INET;
-              addr.sin_addr.s_addr = inet_addr("127.0.0.1");
-              addr.sin_port = htons(27015);
-
-              if (bind(srv, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-                  fprintf(stderr, "BIND_FAIL errno=%d (%s)\n", errno, strerror(errno));
-                  fflush(stderr);
-                  return 5;
-              }
-              fprintf(stderr, "BIND_OK\n");
-              fflush(stderr);
-              listen(srv, 1);
-
-              while (1) {
-                  int cli = accept(srv, NULL, NULL);
-                  if (cli < 0) break;
-                  fprintf(stderr, "CLIENT_CONNECTED\n");
-                  fflush(stderr);
-
-                  char line[128];
-                  while (1) {
-                      ssize_t n = recv(cli, line, sizeof(line) - 1, 0);
-                      if (n <= 0) break;
-                      line[n] = 0;
-
-                      if (strstr(line, "QUIT")) {
-                          writeAll(BASE_DWORD);
-                          const char* bye = "BYE\n";
-                          send(cli, bye, strlen(bye), 0);
-                          break;
-                      }
-
-                      if (!procAlive(g_pid)) {
-                          writeAll(BASE_DWORD);
-                          const char* dead = "DEAD\n";
-                          send(cli, dead, strlen(dead), 0);
-                          close(cli);
-                          close(srv);
-                          close(g_memfd);
-                          return 0;
-                      }
-
-                      uint64_t now = nowMs();
-                      if (now - g_lastChatScan >= 500ULL) {
-                          g_lastChatScan = now;
-                          scanChatBounded();
-                      }
-
-                      if (g_enabled) {
-                          if (g_addrCount == 0 || now - g_lastBaseScan >= 15000ULL) {
-                              g_lastBaseScan = now;
-                              scanBase();
-                          }
-                          if (now - g_lastApply >= 800ULL) {
-                              g_lastApply = now;
-                              float sc = g_scale;
-                              if (g_max_scale > g_min_scale) {
-                                  float r = (float)(rand() % 1000) / 1000.0f;
-                                  sc = g_min_scale + r * (g_max_scale - g_min_scale);
-                              }
-                              if (sc < 1.0f) sc = 1.0f;
-                              if (sc > 10.0f) sc = 10.0f;
-                              writeAll(fbits(0.16f * sc));
-                          }
-                      }
-
-                      char resp[128];
-                      snprintf(resp, sizeof(resp), "STATE %d %.2f %d\n", g_enabled, g_scale, g_addrCount);
-                      send(cli, resp, strlen(resp), 0);
-                  }
-                  close(cli);
-              }
-
-              close(srv);
-              return 0;
+              close(cli);
+            }
+            close(srv);
+            return 0;
           }
           EOF
 
@@ -599,7 +369,9 @@ jobs:
           package com.oxygen.hitbox
 
           import android.content.Intent
+          import android.net.Uri
           import android.os.Bundle
+          import android.provider.Settings
           import android.widget.Button
           import android.widget.TextView
           import android.widget.Toast
@@ -615,14 +387,16 @@ jobs:
                       val out = p.inputStream.bufferedReader().readText()
                       p.waitFor()
                       out
-                  } catch (_: Exception) {
-                      ""
-                  }
+                  } catch (_: Exception) { "" }
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_main)
+
+                  if (!Settings.canDrawOverlays(this)) {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
 
                   val tvStatus = findViewById<TextView>(R.id.tvStatus)
 
@@ -638,11 +412,7 @@ jobs:
                               return@Thread
                           }
 
-                          runOnUiThread {
-                              tvStatus.text = "Root OK, запускаю игру..."
-                              Toast.makeText(this, "Root OK", Toast.LENGTH_SHORT).show()
-                          }
-
+                          runOnUiThread { tvStatus.text = "Запуск игры..." }
                           runRoot("monkey -p $GAME_PACKAGE -c android.intent.category.LAUNCHER 1")
 
                           var pid = 0
@@ -653,10 +423,7 @@ jobs:
                               if (pids.isNotEmpty()) {
                                   for (p in pids) {
                                       val m = runRoot("grep -E 'blackrussia|il2cpp|libbr' /proc/$p/maps 2>/dev/null | head -n1")
-                                      if (m.isNotBlank()) {
-                                          pid = p.toInt()
-                                          break
-                                      }
+                                      if (m.isNotBlank()) { pid = p.toInt(); break }
                                   }
                                   if (pid == 0) pid = pids[0].toInt()
                                   break
@@ -683,10 +450,15 @@ jobs:
 
           import android.app.*
           import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.PixelFormat
           import android.os.Handler
           import android.os.IBinder
           import android.os.Looper
-          import android.widget.Toast
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.widget.*
           import java.io.BufferedReader
           import java.io.BufferedWriter
           import java.io.File
@@ -695,19 +467,42 @@ jobs:
           import java.util.zip.ZipFile
           import kotlin.concurrent.thread
           import kotlin.math.abs
+          import kotlin.math.roundToInt
 
           class ScanService : Service() {
-
               private var running = true
               private var pid = 0
-              private var lastToast = 0L
-              private var lastEnabled = false
-              private var lastScale = 1.0f
+              private var wm: WindowManager? = null
+              private var handleView: TextView? = null
+              private var panelView: LinearLayout? = null
+              private var handleParams: WindowManager.LayoutParams? = null
+              private var panelParams: WindowManager.LayoutParams? = null
+              private var seek: SeekBar? = null
+              private var scaleLabel: TextView? = null
+              private var toggleBtn: Button? = null
+              private var hideCheck: CheckBox? = null
+
+              @Volatile private var desiredScale = 1.0f
+              @Volatile private var desiredEnabled = false
+              @Volatile private var scaleChanged = false
+              @Volatile private var enabledChanged = false
+              @Volatile private var daemonEnabled = false
+              @Volatile private var daemonScale = 1.0f
+              private var hideOnRecord = false
+
+              private var socket: Socket? = null
+              private var out: BufferedWriter? = null
+              private var inp: BufferedReader? = null
 
               override fun onCreate() {
                   super.onCreate()
                   startForeground(1, buildNotification())
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
               }
+
+              private fun runRoot(cmd: String): Process? = try {
+                  ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
+              } catch (_: Exception) { null }
 
               private fun extractDaemon(): File {
                   val outFile = File(cacheDir, "hbd")
@@ -715,16 +510,12 @@ jobs:
                       val apk = File(applicationInfo.sourceDir)
                       ZipFile(apk).use { zip ->
                           val entry = zip.getEntry("lib/arm64-v8a/libhbd.so")
-                          if (entry != null) {
-                              zip.getInputStream(entry).use { inp ->
-                                  outFile.outputStream().use { out -> inp.copyTo(out) }
-                              }
-                          }
+                          if (entry != null) zip.getInputStream(entry).use { i -> outFile.outputStream().use { o -> i.copyTo(o) } }
                       }
                   } catch (_: Exception) {}
                   if (!outFile.exists()) {
-                      val fallback = File(applicationInfo.nativeLibraryDir, "libhbd.so")
-                      if (fallback.exists()) fallback.copyTo(outFile, overwrite = true)
+                      val fb = File(applicationInfo.nativeLibraryDir, "libhbd.so")
+                      if (fb.exists()) fb.copyTo(outFile, overwrite = true)
                   }
                   outFile.setExecutable(true, false)
                   return outFile
@@ -732,103 +523,220 @@ jobs:
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
                   pid = intent?.getIntExtra("pid", 0) ?: 0
-                  if (pid <= 0) {
-                      stopSelf()
-                      return START_NOT_STICKY
-                  }
+                  if (pid <= 0) { stopSelf(); return START_NOT_STICKY }
 
                   thread(isDaemon = true, name = "hb-client") {
                       val bin = extractDaemon()
-                      if (!bin.exists() || bin.length() < 1000) {
-                          toast("Не удалось извлечь libhbd.so")
-                          stopSelf()
-                          return@thread
-                      }
+                      val cmd = "(killall -9 hbd 2>/dev/null; pkill -9 hbd 2>/dev/null; rm -f /data/local/tmp/hbd; cp '${bin.absolutePath}' /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd; /data/local/tmp/hbd $pid) > /data/local/tmp/hbd_out.log 2>&1 &"
+                      runRoot(cmd)
 
-                      val cmd = "(killall -9 hbd 2>/dev/null; pkill -9 hbd 2>/dev/null; rm -f /data/local/tmp/hbd; cp '${bin.absolutePath}' /data/local/tmp/hbd && chmod 755 /data/local/tmp/hbd && chcon u:object_r:shell_exec:s0 /data/local/tmp/hbd 2>/dev/null; echo EXEC_START; /data/local/tmp/hbd $pid) > /data/local/tmp/hbd_out.log 2>&1 &"
-                      val proc = try {
-                          ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start()
-                      } catch (_: Exception) {
-                          null
-                      }
-
-                      var sock: Socket? = null
-                      for (i in 0 until 24) {
+                      var s: Socket? = null
+                      for (i in 0 until 30) {
                           try {
-                              val s = Socket()
-                              s.connect(InetSocketAddress("127.0.0.1", 27015), 500)
-                              sock = s
-                              break
-                          } catch (_: Exception) {
-                              Thread.sleep(250)
+                              val sock = Socket()
+                              sock.connect(InetSocketAddress("127.0.0.1", 27015), 500)
+                              s = sock; break
+                          } catch (_: Exception) { Thread.sleep(200) }
+                      }
+                      if (s == null) {
+                          Handler(Looper.getMainLooper()).post {
+                              Toast.makeText(applicationContext, "Демон не запустился", Toast.LENGTH_LONG).show()
                           }
+                          stopSelf(); return@thread
                       }
+                      socket = s
+                      out = BufferedWriter(s.getOutputStream().writer())
+                      inp = BufferedReader(s.getInputStream().reader())
 
-                      if (sock == null) {
-                          val log = try {
-                              val p = ProcessBuilder("su", "-c", "cat /data/local/tmp/hbd_out.log 2>/dev/null").start()
-                              p.inputStream.bufferedReader().readText().trim()
-                          } catch (_: Exception) { "" }
+                      Handler(Looper.getMainLooper()).post { buildOverlay() }
+
+                      var lastTick = 0L
+                      while (running) {
                           try {
-                              ProcessBuilder("su", "-c", "cat /data/local/tmp/hbd_out.log > /sdcard/hbd_debug.txt 2>/dev/null").start().waitFor()
-                          } catch (_: Exception) {}
-                          toast("Демон не стартовал: " + (if (log.isEmpty()) "нет лога (см. /sdcard/hbd_debug.txt)" else log.take(140)))
-                          stopSelf()
-                          return@thread
-                      }
-
-                      try {
-                          val out = BufferedWriter(sock.getOutputStream().writer())
-                          val inp = BufferedReader(sock.getInputStream().reader())
-
-                          while (running) {
-                              out.write("TICK\n")
-                              out.flush()
-                              val resp = inp.readLine() ?: break
+                              val now = System.currentTimeMillis()
+                              if (scaleChanged) {
+                                  out?.write("SET %.2f\n".format(desiredScale)); scaleChanged = false
+                              } else if (enabledChanged) {
+                                  out?.write(if (desiredEnabled) "ON\n" else "OFF\n"); enabledChanged = false
+                              } else if (now - lastTick > 400) {
+                                  out?.write("TICK\n"); lastTick = now
+                              }
+                              out?.flush()
+                              val resp = inp?.readLine() ?: break
                               if (resp.startsWith("DEAD")) break
                               if (resp.startsWith("STATE ")) {
                                   val parts = resp.split(" ")
-                                  val en = parts.getOrNull(1) == "1"
-                                  val sc = parts.getOrNull(2)?.toFloatOrNull() ?: 1.0f
-                                  val now = System.currentTimeMillis()
-                                  if (en != lastEnabled || (en && abs(sc - lastScale) > 0.05f)) {
-                                      if (now - lastToast > 700) {
-                                          lastToast = now
-                                          val msg = if (en) "Hitbox ON x%.1f".format(sc) else "Hitbox OFF"
-                                          toast(msg)
-                                      }
-                                      lastEnabled = en
-                                      lastScale = sc
-                                  }
+                                  daemonEnabled = parts.getOrNull(1) == "1"
+                                  daemonScale = parts.getOrNull(2)?.toFloatOrNull() ?: 1.0f
+                                  Handler(Looper.getMainLooper()).post { updateUiFromDaemon() }
                               }
-                              Thread.sleep(400)
-                          }
-
-                          out.write("QUIT\n")
-                          out.flush()
-                      } catch (_: Exception) {
-                      } finally {
-                          try { sock.close() } catch (_: Exception) {}
-                          try { proc?.destroy() } catch (_: Exception) {}
-                          stopSelf()
+                          } catch (_: Exception) { break }
+                          Thread.sleep(150)
                       }
+                      try { out?.write("QUIT\n"); out?.flush() } catch (_: Exception) {}
+                      try { socket?.close() } catch (_: Exception) {}
+                      stopSelf()
                   }
-
                   return START_STICKY
               }
 
-              private fun toast(text: String) {
-                  Handler(Looper.getMainLooper()).post {
-                      Toast.makeText(applicationContext, text, Toast.LENGTH_LONG).show()
+              private fun updateUiFromDaemon() {
+                  toggleBtn?.text = if (daemonEnabled) "ВЫКЛ" else "ВКЛ"
+                  toggleBtn?.setBackgroundColor(if (daemonEnabled) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
+              }
+
+              private fun buildOverlay() {
+                  val w = wm ?: return
+                  val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  val commonFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+
+                  val handle = TextView(this).apply {
+                      text = "▶ @oxygen_project_bot"
+                      setTextColor(Color.parseColor("#66E0FF"))
+                      textSize = 14f
+                      setPadding(24, 12, 24, 12)
+                      setBackgroundColor(Color.parseColor("#CC0E1116"))
+                  }
+                  val hLp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      type,
+                      commonFlags,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = 40; y = 200
+                  }
+                  handleView = handle; handleParams = hLp
+                  w.addView(handle, hLp)
+
+                  var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
+                  handle.setOnTouchListener { v, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = ev.rawX; downY = ev.rawY
+                              startX = hLp.x; startY = hLp.y
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = (ev.rawX - downX).toInt(); val dy = (ev.rawY - downY).toInt()
+                              if (abs(dx) > 8 || abs(dy) > 8) moved = true
+                              hLp.x = startX + dx; hLp.y = startY + dy
+                              w.updateViewLayout(handle, hLp)
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) togglePanel()
+                              true
+                          }
+                          else -> false
+                      }
+                  }
+
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(32, 24, 32, 24)
+                      setBackgroundColor(Color.parseColor("#E60E1116"))
+                      minimumWidth = 700
+                  }
+                  val header = TextView(this).apply {
+                      text = "@oxygen_project_bot"
+                      setTextColor(Color.parseColor("#66E0FF"))
+                      textSize = 15f
+                      setPadding(0, 0, 0, 12)
+                  }
+                  val label = TextView(this).apply {
+                      text = "Хитбокс: %.1f".format(desiredScale)
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                  }
+                  scaleLabel = label
+                  val sb = SeekBar(this).apply {
+                      max = 90
+                      progress = ((desiredScale - 1f) * 10f).roundToInt().coerceIn(0, 90)
+                  }
+                  seek = sb
+                  sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                          desiredScale = 1f + progress / 10f
+                          label.text = "Хитбокс: %.1f".format(desiredScale)
+                          if (fromUser) scaleChanged = true
+                      }
+                      override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                      override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                  })
+                  val btn = Button(this).apply {
+                      text = "ВКЛ"
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#2E7D32"))
+                  }
+                  toggleBtn = btn
+                  btn.setOnClickListener {
+                      desiredEnabled = !desiredEnabled
+                      enabledChanged = true
+                      btn.text = if (desiredEnabled) "ВЫКЛ" else "ВКЛ"
+                      btn.setBackgroundColor(if (desiredEnabled) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
+                  }
+                  val hideCb = CheckBox(this).apply {
+                      text = "Скрывать при записи"
+                      setTextColor(Color.WHITE)
+                      isChecked = hideOnRecord
+                  }
+                  hideCheck = hideCb
+                  hideCb.setOnCheckedChangeListener { _, checked ->
+                      hideOnRecord = checked
+                      applySecureFlag()
+                  }
+
+                  panel.addView(header)
+                  panel.addView(label)
+                  panel.addView(sb)
+                  panel.addView(btn)
+                  panel.addView(hideCb)
+
+                  val pLp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      type,
+                      commonFlags,
+                      PixelFormat.TRANSLUCENT
+                  ).apply {
+                      gravity = Gravity.TOP or Gravity.START
+                      x = 40; y = 320
+                  }
+                  panelView = panel; panelParams = pLp
+              }
+
+              private fun togglePanel() {
+                  val w = wm ?: return
+                  val p = panelView ?: return
+                  val lp = panelParams ?: return
+                  if (p.parent != null) {
+                      w.removeView(p)
+                  } else {
+                      applySecureFlag()
+                      w.addView(p, lp)
+                  }
+              }
+
+              private fun applySecureFlag() {
+                  val w = wm ?: return
+                  val flag = if (hideOnRecord) WindowManager.LayoutParams.FLAG_SECURE else 0
+                  handleParams?.let {
+                      it.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or flag
+                      handleView?.let { v -> if (v.parent != null) w.updateViewLayout(v, it) }
+                  }
+                  panelParams?.let {
+                      it.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or flag
+                      panelView?.let { v -> if (v.parent != null) w.updateViewLayout(v, it) }
                   }
               }
 
               private fun buildNotification(): Notification {
                   val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
                   val ch = "hb"
-                  nm.createNotificationChannel(
-                      NotificationChannel(ch, "Hitbox", NotificationManager.IMPORTANCE_LOW)
-                  )
+                  nm.createNotificationChannel(NotificationChannel(ch, "Hitbox", NotificationManager.IMPORTANCE_LOW))
                   return Notification.Builder(this, ch)
                       .setContentTitle("HitboxScan")
                       .setSmallIcon(android.R.drawable.ic_menu_info_details)
@@ -838,6 +746,10 @@ jobs:
               override fun onDestroy() {
                   super.onDestroy()
                   running = false
+                  try { wm?.removeView(handleView) } catch (_: Exception) {}
+                  try { wm?.removeView(panelView) } catch (_: Exception) {}
+                  try { out?.write("QUIT\n"); out?.flush() } catch (_: Exception) {}
+                  try { socket?.close() } catch (_: Exception) {}
               }
 
               override fun onBind(intent: Intent?): IBinder? = null
