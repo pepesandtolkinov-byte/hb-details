@@ -24,7 +24,7 @@ jobs:
           export ANDROID_SDK_ROOT=$HOME/android-sdk
           export ANDROID_HOME=$HOME/android-sdk
           mkdir -p $ANDROID_SDK_ROOT/cmdline-tools
-          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -O /tmp/cmdline.zip
+          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline.zip
           unzip -q -o /tmp/cmdline.zip -d $ANDROID_SDK_ROOT/cmdline-tools
           if [ -d "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" ]; then
             mv $ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools $ANDROID_SDK_ROOT/cmdline-tools/latest
@@ -103,8 +103,8 @@ jobs:
                   applicationId "com.oxygen.hitbox"
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
-                  versionName "3.0"
+                  versionCode 4
+                  versionName "4.0"
               }
 
               signingConfigs {
@@ -229,14 +229,21 @@ jobs:
           #include <sys/wait.h>
 
           static int g_pid=-1,g_memfd=-1;
-          static uintptr_t g_addrs[800];
-          static uint32_t g_orig[800];
-          static int g_addrCount=0;
-          static int g_enabled=0;
-          static float g_scale=1.0f;
-          static uint64_t g_lastBaseScan=0,g_lastApply=0;
-          static uint32_t g_basePattern[4]={1042536202u,1052844354u,1065353216u,0};
-          static int g_baseCount=3;
+          static uintptr_t g_hbAddrs[400];
+          static uint32_t g_hbOrig[400];
+          static int g_hbCount=0;
+          static int g_hbEnabled=0;
+          static float g_hbScale=1.0f;
+
+          static uintptr_t g_hpAddrs[64];
+          static uint32_t g_hpOrig[64];
+          static int g_hpCount=0;
+          static int g_hpFreeze=0;
+          static uint32_t g_hpValue=0;
+
+          static uint64_t g_lastScan=0,g_lastApply=0,g_lastHpScan=0;
+          static const uint32_t HB_BASE_1=1042536202u; // 0.16f
+          static const uint32_t HB_BASE_2=1052844354u; // 0.377f
 
           struct Region{uintptr_t s,e;};
           static struct Region g_regions[2048];
@@ -264,33 +271,31 @@ jobs:
             char p[64];snprintf(p,sizeof(p),"/proc/%d/mem",pid);
             g_memfd=open(p,O_RDWR);
             if(g_memfd>=0)return 1;
-            int e1=errno;
             if(ptrace(PTRACE_ATTACH,pid,0,0)==0){
               int st=0;
               for(int i=0;i<20;i++){pid_t w=waitpid(pid,&st,__WALL);if(w==pid&&WIFSTOPPED(st))break;if(w<0)break;usleep(10000);}
               g_memfd=open(p,O_RDWR);
-              int e2=errno;
               ptrace(PTRACE_DETACH,pid,0,0);
               if(g_memfd>=0)return 1;
-              printf("ERR openMem direct=%d ptrace=%d (%s)\n",e1,e2,strerror(e2));fflush(stdout);
-            }else{int ep=errno;printf("ERR ptrace attach=%d (%s) mem=%d\n",ep,strerror(ep),e1);fflush(stdout);}
+            }
             return 0;
           }
 
-          static void scanPattern(uint32_t pattern,int limit){
+          static void scanHB(uint32_t pattern,int limit){
             if(g_memfd<0||g_pid<=0)return;
-            loadMaps(g_pid);g_addrCount=0;
+            loadMaps(g_pid);
+            g_hbCount=0;
             const size_t CHUNK=1<<20;
             unsigned char*buf=malloc(CHUNK+8);if(!buf)return;
-            for(int r=0;r<g_regionCount&&g_addrCount<limit;r++){
+            for(int r=0;r<g_regionCount&&g_hbCount<limit;r++){
               uintptr_t cur=g_regions[r].s;
-              while(cur<g_regions[r].e&&g_addrCount<limit){
+              while(cur<g_regions[r].e&&g_hbCount<limit){
                 size_t rem=g_regions[r].e-cur;size_t want=rem>CHUNK?CHUNK:rem;
                 ssize_t got=pread(g_memfd,buf,want,(off_t)cur);if(got<=0)break;
                 size_t off=(size_t)((4-(cur&3))&3);
                 for(ssize_t i=(ssize_t)off;i+4<=got;i+=4){
                   uint32_t v;memcpy(&v,buf+i,4);
-                  if(v==pattern){g_addrs[g_addrCount]=cur+(uintptr_t)i;g_orig[g_addrCount]=v;g_addrCount++;if(g_addrCount>=limit)break;}
+                  if(v==pattern){g_hbAddrs[g_hbCount]=cur+(uintptr_t)i;g_hbOrig[g_hbCount]=v;g_hbCount++;if(g_hbCount>=limit)break;}
                 }
                 cur+=(uintptr_t)got;if(got<(ssize_t)want)break;
               }
@@ -298,21 +303,56 @@ jobs:
             free(buf);
           }
 
-          static void scanAnyBase(void){
-            for(int pi=0;pi<g_baseCount;pi++){scanPattern(g_basePattern[pi],400);if(g_addrCount>0)break;}
+          static void applyHB(void){
+            if(g_memfd<0)return;
+            if(g_hbCount==0){
+              scanHB(HB_BASE_1,400);
+              if(g_hbCount==0)scanHB(HB_BASE_2,400);
+              g_lastScan=nowMs();
+            }
+            if(g_hbCount==0)return;
+            float base=(*(float*)&g_hbOrig[0]);
+            uint32_t bits=fbits(base*g_hbScale);
+            for(int i=0;i<g_hbCount;i++)pwrite(g_memfd,&bits,4,(off_t)g_hbAddrs[i]);
           }
 
-          static int writeAll(uint32_t bits){
-            if(g_memfd<0)return 0;int ok=0;
-            for(int i=0;i<g_addrCount;i++){if(pwrite(g_memfd,&bits,4,(off_t)g_addrs[i])==4)ok++;}
-            return ok;
+          static void restoreHB(void){
+            if(g_memfd<0)return;
+            for(int i=0;i<g_hbCount;i++)pwrite(g_memfd,&g_hbOrig[i],4,(off_t)g_hbAddrs[i]);
           }
-          static void restoreBase(void){if(g_memfd<0)return;for(int i=0;i<g_addrCount;i++)pwrite(g_memfd,&g_orig[i],4,(off_t)g_addrs[i]);}
 
-          static void applyCurrent(void){
-            if(g_addrCount==0)scanAnyBase();
-            float base=(g_addrCount>0)?*(float*)&g_orig[0]:0.16f;
-            writeAll(fbits(base*g_scale));
+          static void scanHP(void){
+            if(g_memfd<0||g_pid<=0)return;
+            loadMaps(g_pid);
+            g_hpCount=0;
+            const size_t CHUNK=1<<20;
+            unsigned char*buf=malloc(CHUNK+8);if(!buf)return;
+            for(int r=0;r<g_regionCount&&g_hpCount<64;r++){
+              uintptr_t cur=g_regions[r].s;
+              while(cur<g_regions[r].e&&g_hpCount<64){
+                size_t rem=g_regions[r].e-cur;size_t want=rem>CHUNK?CHUNK:rem;
+                ssize_t got=pread(g_memfd,buf,want,(off_t)cur);if(got<=0)break;
+                size_t off=(size_t)((4-(cur&3))&3);
+                for(ssize_t i=(ssize_t)off;i+4<=got;i+=4){
+                  uint32_t v;memcpy(&v,buf+i,4);
+                  float fv;memcpy(&fv,&v,4);
+                  if(fv>=0.5f&&fv<=1.5f){g_hpAddrs[g_hpCount]=cur+(uintptr_t)i;g_hpOrig[g_hpCount]=v;g_hpCount++;}
+                }
+                cur+=(uintptr_t)got;if(got<(ssize_t)want)break;
+              }
+            }
+            free(buf);
+          }
+
+          static void freezeHP(void){
+            if(g_memfd<0)return;
+            if(g_hpCount==0)scanHP();
+            if(g_hpCount==0)return;
+            for(int i=0;i<g_hpCount;i++){
+              float fv=1.0f;
+              uint32_t bits=fbits(fv);
+              pwrite(g_memfd,&bits,4,(off_t)g_hpAddrs[i]);
+            }
           }
 
           int main(int argc,char**argv){
@@ -326,34 +366,30 @@ jobs:
 
             char line[128];
             while(fgets(line,sizeof(line),stdin)){
-              if(strstr(line,"QUIT")){restoreBase();printf("BYE\n");break;}
-              if(!procAlive(g_pid)){restoreBase();printf("DEAD\n");break;}
-              if(strncmp(line,"ON",2)==0){g_enabled=1;if(g_addrCount==0){scanAnyBase();g_lastBaseScan=nowMs();}applyCurrent();}
-              else if(strncmp(line,"OFF",3)==0){g_enabled=0;restoreBase();}
+              if(strstr(line,"QUIT")){restoreHB();printf("BYE\n");break;}
+              if(!procAlive(g_pid)){restoreHB();printf("DEAD\n");break;}
+              if(strncmp(line,"ON",2)==0){g_hbEnabled=1;applyHB();}
+              else if(strncmp(line,"OFF",3)==0){g_hbEnabled=0;restoreHB();}
               else if(strncmp(line,"SET ",4)==0){
                 float v=atof(line+4);if(v<1.0f)v=1.0f;if(v>10.0f)v=10.0f;
-                g_scale=v;g_enabled=1;
-                if(g_addrCount==0){scanAnyBase();g_lastBaseScan=nowMs();}
-                applyCurrent();
-              } else if(strncmp(line,"SCAN ",5)==0){
-                float v=atof(line+5);uint32_t bits=fbits(v);
-                g_baseCount=1;g_basePattern[0]=bits;
-                scanPattern(bits,400);
-                printf("SCANNED pattern=%.3f addrs=%d\n",v,g_addrCount);
-                if(g_addrCount>0){g_enabled=1;applyCurrent();}
-              } else if(strncmp(line,"TICK",4)==0){
+                g_hbScale=v;g_hbEnabled=1;applyHB();
+              }
+              else if(strncmp(line,"HPON",4)==0){g_hpFreeze=1;freezeHP();}
+              else if(strncmp(line,"HPOFF",5)==0){g_hpFreeze=0;}
+              else if(strncmp(line,"TICK",4)==0){
                 uint64_t now=nowMs();
-                if(g_enabled){
-                  if(g_addrCount==0){if(now-g_lastBaseScan>3000ULL){scanAnyBase();g_lastBaseScan=now;}}
+                if(g_hbEnabled){
+                  if(g_hbCount==0){if(now-g_lastScan>2000ULL){applyHB();}}
                   else {
-                    if(now-g_lastBaseScan>15000ULL){restoreBase();scanAnyBase();g_lastBaseScan=now;}
-                    if(now-g_lastApply>700ULL){applyCurrent();g_lastApply=now;}
+                    if(now-g_lastScan>15000ULL){restoreHB();applyHB();}
+                    if(now-g_lastApply>600ULL){applyHB();g_lastApply=now;}
                   }
                 }
+                if(g_hpFreeze){freezeHP();}
               }
-              printf("STATE %d %.2f %d\n",g_enabled,g_scale,g_addrCount);
+              printf("STATE %d %.2f %d %d\n",g_hbEnabled,g_hbScale,g_hbCount,g_hpFreeze);
             }
-            restoreBase();if(g_memfd>=0)close(g_memfd);return 0;
+            restoreHB();if(g_memfd>=0)close(g_memfd);return 0;
           }
           EOF
 
@@ -482,6 +518,7 @@ jobs:
               private var handleParams: WindowManager.LayoutParams? = null
               private var panelParams: WindowManager.LayoutParams? = null
               private var toggleBtn: Button? = null
+              private var hpBtn: Button? = null
               private var statusView: TextView? = null
 
               @Volatile private var daemonOut: BufferedWriter? = null
@@ -489,9 +526,12 @@ jobs:
               @Volatile private var desiredEnabled = false
               @Volatile private var scaleChanged = false
               @Volatile private var enabledChanged = false
+              @Volatile private var hpToggle = false
+              @Volatile private var hpChanged = false
               @Volatile private var daemonEnabled = false
               @Volatile private var daemonScale = 1.0f
               @Volatile private var daemonAddrs = 0
+              @Volatile private var daemonHp = false
               private var hideOnRecord = false
 
               override fun onCreate() {
@@ -546,18 +586,19 @@ jobs:
                               val now = System.currentTimeMillis()
                               if (scaleChanged) { out.write("SET %.2f\n".format(desiredScale)); out.flush(); scaleChanged = false }
                               else if (enabledChanged) { out.write(if (desiredEnabled) "ON\n" else "OFF\n"); out.flush(); enabledChanged = false }
+                              else if (hpChanged) { out.write(if (hpToggle) "HPON\n" else "HPOFF\n"); out.flush(); hpChanged = false }
                               else if (now - lastTick > 350) { out.write("TICK\n"); out.flush(); lastTick = now }
 
                               val resp = inp.readLine()
                               if (resp == null) { updateStatus("Демон закрылся"); break }
                               if (resp.startsWith("ERR")) updateStatus(resp)
                               else if (resp.startsWith("READY")) updateStatus("Подключено: $resp")
-                              else if (resp.startsWith("SCANNED")) updateStatus(resp)
                               else if (resp.startsWith("STATE ")) {
                                   val parts = resp.split(" ")
                                   daemonEnabled = parts.getOrNull(1) == "1"
                                   daemonScale = parts.getOrNull(2)?.toFloatOrNull() ?: 1.0f
                                   daemonAddrs = parts.getOrNull(3)?.toIntOrNull() ?: 0
+                                  daemonHp = parts.getOrNull(4) == "1"
                                   Handler(Looper.getMainLooper()).post { updateUiFromDaemon() }
                               } else if (resp.startsWith("DEAD")) { updateStatus("Игра закрыта"); break }
                           } catch (_: Exception) { break }
@@ -581,7 +622,9 @@ jobs:
               private fun updateUiFromDaemon() {
                   toggleBtn?.text = if (daemonEnabled) "ВЫКЛ" else "ВКЛ"
                   toggleBtn?.setBackgroundColor(if (daemonEnabled) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
-                  statusView?.text = "Адресов: $daemonAddrs | %s".format(if (daemonEnabled) "ON x%.1f".format(daemonScale) else "OFF")
+                  hpBtn?.text = if (daemonHp) "HP OFF" else "HP ON"
+                  hpBtn?.setBackgroundColor(if (daemonHp) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
+                  statusView?.text = "Хитбокс: ${daemonAddrs} | %s".format(if (daemonEnabled) "ON x%.1f".format(daemonScale) else "OFF")
               }
 
               private fun buildOverlay() {
@@ -664,35 +707,18 @@ jobs:
                       btn.text = if (desiredEnabled) "ВЫКЛ" else "ВКЛ"
                       btn.setBackgroundColor(if (desiredEnabled) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
                   }
-
-                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  val scanInput = EditText(this).apply {
-                      hint = "значение"
+                  val hp = Button(this).apply {
+                      text = "HP ON"
                       setTextColor(Color.WHITE)
-                      hintTextColor = Color.parseColor("#90A4AE")
-                      setBackgroundColor(Color.parseColor("#223040"))
-                      setPadding(16, 8, 16, 8)
+                      setBackgroundColor(Color.parseColor("#C62828"))
                   }
-                  val scanBtn = Button(this).apply {
-                      text = "Ручной скан"
-                      setTextColor(Color.WHITE)
-                      setBackgroundColor(Color.parseColor("#1E88E5"))
-                      setOnClickListener {
-                          val v = scanInput.text.toString().toFloatOrNull()
-                          if (v != null) {
-                              val bw = daemonOut
-                              if (bw != null) {
-                                  thread(isDaemon = true) {
-                                      try { bw.write("SCAN %.4f\n".format(v)); bw.flush() } catch (_: Exception) {}
-                                  }
-                              } else {
-                                  updateStatus("Демон ещё не готов")
-                              }
-                          }
-                      }
+                  hpBtn = hp
+                  hp.setOnClickListener {
+                      hpToggle = !hpToggle
+                      hpChanged = true
+                      hp.text = if (hpToggle) "HP OFF" else "HP ON"
+                      hp.setBackgroundColor(if (hpToggle) Color.parseColor("#2E7D32") else Color.parseColor("#C62828"))
                   }
-                  row.addView(scanInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                  row.addView(scanBtn)
 
                   val hideCb = CheckBox(this).apply {
                       text = "Скрывать при записи"
@@ -713,7 +739,7 @@ jobs:
                   panel.addView(label)
                   panel.addView(sb)
                   panel.addView(btn)
-                  panel.addView(row)
+                  panel.addView(hp)
                   panel.addView(hideCb)
                   panel.addView(status)
 
