@@ -21,10 +21,21 @@ jobs:
 
       - name: Install Android SDK, NDK
         run: |
+          set -e
           export ANDROID_SDK_ROOT=$HOME/android-sdk
           export ANDROID_HOME=$HOME/android-sdk
           mkdir -p $ANDROID_SDK_ROOT/cmdline-tools
-          wget -q https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/cmdline.zip
+          rm -f /tmp/cmdline.zip
+          wget -q "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -O /tmp/cmdline.zip
+          if [ ! -s /tmp/cmdline.zip ]; then
+            echo "ОШИБКА: /tmp/cmdline.zip пустой"
+            exit 1
+          fi
+          if ! unzip -tq /tmp/cmdline.zip >/dev/null 2>&1; then
+            echo "ОШИБКА: скачанный файл не zip:"
+            head -c 200 /tmp/cmdline.zip
+            exit 1
+          fi
           unzip -q -o /tmp/cmdline.zip -d $ANDROID_SDK_ROOT/cmdline-tools
           if [ -d "$ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools" ]; then
             mv $ANDROID_SDK_ROOT/cmdline-tools/cmdline-tools $ANDROID_SDK_ROOT/cmdline-tools/latest
@@ -44,6 +55,7 @@ jobs:
 
       - name: Unzip and rebuild project
         run: |
+          set -e
           rm -rf work && mkdir work
           ZIP=$(ls *.zip 2>/dev/null | head -n 1)
           if [ -z "$ZIP" ]; then echo "ОШИБКА: .zip не найден"; exit 1; fi
@@ -239,11 +251,10 @@ jobs:
           static uint32_t g_hpOrig[64];
           static int g_hpCount=0;
           static int g_hpFreeze=0;
-          static uint32_t g_hpValue=0;
 
           static uint64_t g_lastScan=0,g_lastApply=0,g_lastHpScan=0;
-          static const uint32_t HB_BASE_1=1042536202u; // 0.16f
-          static const uint32_t HB_BASE_2=1052844354u; // 0.377f
+          static const uint32_t HB_BASE_1=1042536202u;
+          static const uint32_t HB_BASE_2=1052844354u;
 
           struct Region{uintptr_t s,e;};
           static struct Region g_regions[2048];
@@ -348,11 +359,8 @@ jobs:
             if(g_memfd<0)return;
             if(g_hpCount==0)scanHP();
             if(g_hpCount==0)return;
-            for(int i=0;i<g_hpCount;i++){
-              float fv=1.0f;
-              uint32_t bits=fbits(fv);
-              pwrite(g_memfd,&bits,4,(off_t)g_hpAddrs[i]);
-            }
+            uint32_t bits=fbits(1.0f);
+            for(int i=0;i<g_hpCount;i++)pwrite(g_memfd,&bits,4,(off_t)g_hpAddrs[i]);
           }
 
           int main(int argc,char**argv){
